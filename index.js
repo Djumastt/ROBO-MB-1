@@ -1,14 +1,45 @@
 const http = require('http');
-const { createClient } = require('@supabase/supabase-js');
+const { Pool } = require('pg');
 
-const supabaseUrl = 'https://wihubgelrhrdhfcrrfmc.supabase.co';
-const supabaseKey = process.env.SUPABASE_KEY;
-const supabase = createClient(supabaseUrl, supabaseKey);
+// ==========================================
+// LIGAÇÃO AO POSTGRES DO RAILWAY
+// ==========================================
+const connectionString =
+    process.env.DATABASE_URL ||
+    process.env.POSTGRES_URL ||
+    process.env.DATABASE_PRIVATE_URL ||
+    process.env.DATABASE_PUBLIC_URL;
+
+const pool = connectionString
+    ? new Pool({
+          connectionString,
+          ssl: connectionString.includes('railway.internal')
+              ? false
+              : { rejectUnauthorized: false }
+      })
+    : new Pool({
+          host: process.env.PGHOST,
+          port: process.env.PGPORT ? parseInt(process.env.PGPORT, 10) : 5432,
+          user: process.env.PGUSER,
+          password: process.env.PGPASSWORD,
+          database: process.env.PGDATABASE,
+          ssl: false
+      });
 
 // Configuração da Evolution API no Railway
-const EVOLUTION_API_URL = (process.env.EVOLUTION_API_URL || 'https://evolution-api-production-02895703.up.railway.app').replace(/\/+$/, '');
-const EVOLUTION_INSTANCE = process.env.EVOLUTION_INSTANCE || 'default';
-const EVOLUTION_API_KEY = process.env.EVOLUTION_API_KEY || '';
+const EVOLUTION_API_URL = (
+    process.env.EVOLUTION_API_URL ||
+    process.env.EVOLUTION_URL ||
+    'https://evolution-api-production-02895703.up.railway.app'
+).replace(/\/+$/, '');
+const EVOLUTION_INSTANCE =
+    process.env.EVOLUTION_INSTANCE ||
+    process.env.INSTANCE_NAME ||
+    'auto_bot';
+const EVOLUTION_API_KEY =
+    process.env.EVOLUTION_API_KEY ||
+    process.env.EVOLUTION_KEY ||
+    '';
 const PORT = process.env.PORT || 3000;
 
 // ID do Grupo Permitido (fallback de segurança)
@@ -31,6 +62,18 @@ const TABELAS_FILA = [
     'fila_macrodroid_9'
 ];
 
+const TABELAS_PERMITIDAS_ADDTB = [
+    'tabela_precos',
+    'semanais',
+    'mensais',
+    'diamantes',
+    'comandos_customizados',
+    'transecoes_pendentes',
+    'fila_macrodroid',
+    'memoria_aguardando',
+    'pagamentos'
+];
+
 let indiceUltimaFila = 0;
 
 // Memória local para garantir sincronização imediata dos estados das filas
@@ -46,6 +89,102 @@ const memoriaFilas = {
     'fila_macrodroid_8': false,
     'fila_macrodroid_9': false
 };
+
+// ==========================================
+// CRIAÇÃO AUTOMÁTICA DAS TABELAS E COLUNAS
+// ==========================================
+async function inicializarBancoDados() {
+    console.log("🗄️ A verificar e criar tabelas automaticamente no Postgres do Railway...");
+
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS config_filas (
+            nome_tabela TEXT PRIMARY KEY,
+            ativa BOOLEAN DEFAULT FALSE
+        );
+    `);
+
+    for (const tabelaFila of TABELAS_FILA) {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS ${tabelaFila} (
+                id SERIAL PRIMARY KEY,
+                telefone TEXT,
+                pacote TEXT,
+                status TEXT DEFAULT 'pendente',
+                sender TEXT,
+                referencia TEXT,
+                grupo_id TEXT,
+                criado_em TIMESTAMP DEFAULT NOW()
+            );
+        `);
+    }
+
+    const tabelasPacotes = ['diamantes', 'mensais', 'semanais', 'tabela_precos'];
+    for (const tabPacote of tabelasPacotes) {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS ${tabPacote} (
+                id SERIAL PRIMARY KEY,
+                megas TEXT,
+                valor NUMERIC
+            );
+        `);
+    }
+
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS comandos_customizados (
+            comando TEXT PRIMARY KEY,
+            resposta TEXT
+        );
+    `);
+
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS transecoes_pendentes (
+            id SERIAL PRIMARY KEY,
+            referencia TEXT,
+            valor NUMERIC,
+            status TEXT DEFAULT 'pendente',
+            criado_em TIMESTAMP DEFAULT NOW()
+        );
+    `);
+
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS memoria_aguardando (
+            id SERIAL PRIMARY KEY,
+            sender TEXT,
+            valor NUMERIC,
+            referencia TEXT,
+            status TEXT DEFAULT 'pendente',
+            usado_por TEXT,
+            data_uso TEXT
+        );
+    `);
+
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS pagamentos (
+            id SERIAL PRIMARY KEY,
+            numero TEXT
+        );
+    `);
+
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS historico_concluidos (
+            id SERIAL PRIMARY KEY,
+            referencia TEXT,
+            telefone TEXT,
+            pacote TEXT,
+            sender TEXT,
+            grupo_id TEXT
+        );
+    `);
+
+    // Garante o registo inicial da fila mãe em config_filas
+    await pool.query(`
+        INSERT INTO config_filas (nome_tabela, ativa)
+        VALUES ('fila_macrodroid', TRUE)
+        ON CONFLICT (nome_tabela) DO NOTHING;
+    `);
+
+    console.log("✅ Tabelas e colunas criadas/verificadas com sucesso no Postgres!");
+}
 
 // ==========================================
 // CAMADA DE COMUNICAÇÃO COM EVOLUTION API
@@ -126,7 +265,6 @@ async function removerParticipanteGrupo(groupJid, participantJid) {
 }
 
 async function alterarConfigGrupo(groupJid, setting) {
-    // setting: 'announcement' (fechar) ou 'not_announcement' (abrir)
     return await evoRequest(`/group/updateSetting/${EVOLUTION_INSTANCE}?groupJid=${encodeURIComponent(groupJid)}`, 'POST', {
         action: setting
     });
@@ -137,13 +275,13 @@ async function obterMetadadosGrupo(groupJid) {
 }
 
 // ==========================================
-// FILAS E DISPOSITIVOS
+// FILAS E DISPOSITIVOS (POSTGRES)
 // ==========================================
 async function carregarConfigFilas() {
     try {
-        const { data } = await supabase.from('config_filas').select('*');
-        if (data && data.length > 0) {
-            data.forEach(item => {
+        const { rows } = await pool.query('SELECT nome_tabela, ativa FROM config_filas');
+        if (rows && rows.length > 0) {
+            rows.forEach(item => {
                 if (item.nome_tabela in memoriaFilas) {
                     memoriaFilas[item.nome_tabela] = !!item.ativa;
                 }
@@ -178,11 +316,22 @@ async function obterProximaTabelaFila() {
 
 async function inserirNaFilaAtiva(dadosPedido) {
     const tabelaDestino = await obterProximaTabelaFila();
-    const { error } = await supabase.from(tabelaDestino).insert([dadosPedido]);
-    if (error) {
-        console.log(`Erro ao inserir na tabela ${tabelaDestino}:`, error);
-    } else {
+    try {
+        await pool.query(
+            `INSERT INTO ${tabelaDestino} (telefone, pacote, status, sender, referencia, grupo_id)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [
+                dadosPedido.telefone,
+                dadosPedido.pacote,
+                dadosPedido.status || 'pendente',
+                dadosPedido.sender,
+                dadosPedido.referencia,
+                dadosPedido.grupo_id
+            ]
+        );
         console.log(`Pedido direcionado com sucesso para a tabela: ${tabelaDestino}`);
+    } catch (error) {
+        console.log(`Erro ao inserir na tabela ${tabelaDestino}:`, error);
     }
     return tabelaDestino;
 }
@@ -200,49 +349,43 @@ function formatarNomeDispositivo(nomeTabela) {
 // ==========================================
 // FUNÇÃO CENTRALIZADA DE PROCESSAMENTO DE PACOTE
 // ==========================================
+async function buscarPacoteNaTabela(nomeTabela, valorPagamento, pacoteInput) {
+    if (valorPagamento) {
+        const resVal = await pool.query(
+            `SELECT * FROM ${nomeTabela} WHERE valor = $1 LIMIT 1`,
+            [valorPagamento]
+        );
+        if (resVal.rows.length > 0) return resVal.rows[0];
+    }
+    if (pacoteInput) {
+        const resPac = await pool.query(
+            `SELECT * FROM ${nomeTabela} WHERE megas ILIKE $1 LIMIT 1`,
+            [`%${pacoteInput}%`]
+        );
+        if (resPac.rows.length > 0) return resPac.rows[0];
+    }
+    return null;
+}
+
 async function identificarEProcessarPacote(valorPagamento, pacoteInput) {
     let dadosEncontrados = null;
     let tipoOferta = 'normal';
 
-    if (valorPagamento) {
-        const { data: dDiamante } = await supabase.from('diamantes').select('*').eq('valor', valorPagamento).maybeSingle();
-        if (dDiamante) dadosEncontrados = dDiamante;
-    }
-    if (!dadosEncontrados && pacoteInput) {
-        const { data: dDiamante } = await supabase.from('diamantes').select('*').ilike('megas', `%${pacoteInput}%`).maybeSingle();
-        if (dDiamante) dadosEncontrados = dDiamante;
-    }
+    dadosEncontrados = await buscarPacoteNaTabela('diamantes', valorPagamento, pacoteInput);
     if (dadosEncontrados) tipoOferta = 'diamante';
 
-    if (!dadosEncontrados && valorPagamento) {
-        const { data: dMensal } = await supabase.from('mensais').select('*').eq('valor', valorPagamento).maybeSingle();
-        if (dMensal) dadosEncontrados = dMensal;
+    if (!dadosEncontrados) {
+        dadosEncontrados = await buscarPacoteNaTabela('mensais', valorPagamento, pacoteInput);
+        if (dadosEncontrados) tipoOferta = 'mensal';
     }
-    if (!dadosEncontrados && pacoteInput) {
-        const { data: dMensal } = await supabase.from('mensais').select('*').ilike('megas', `%${pacoteInput}%`).maybeSingle();
-        if (dMensal) dadosEncontrados = dMensal;
-    }
-    if (dadosEncontrados && tipoOferta === 'normal') tipoOferta = 'mensal';
-
-    if (!dadosEncontrados && valorPagamento) {
-        const { data: dSemanal } = await supabase.from('semanais').select('*').eq('valor', valorPagamento).maybeSingle();
-        if (dSemanal) dadosEncontrados = dSemanal;
-    }
-    if (!dadosEncontrados && pacoteInput) {
-        const { data: dSemanal } = await supabase.from('semanais').select('*').ilike('megas', `%${pacoteInput}%`).maybeSingle();
-        if (dSemanal) dadosEncontrados = dSemanal;
-    }
-    if (dadosEncontrados && tipoOferta === 'normal') tipoOferta = 'semanal';
 
     if (!dadosEncontrados) {
-        if (valorPagamento) {
-            const { data: dPreco } = await supabase.from('tabela_precos').select('*').eq('valor', valorPagamento).maybeSingle();
-            if (dPreco) dadosEncontrados = dPreco;
-        }
-        if (!dadosEncontrados && pacoteInput) {
-            const { data: dPreco } = await supabase.from('tabela_precos').select('*').ilike('megas', `%${pacoteInput}%`).maybeSingle();
-            if (dPreco) dadosEncontrados = dPreco;
-        }
+        dadosEncontrados = await buscarPacoteNaTabela('semanais', valorPagamento, pacoteInput);
+        if (dadosEncontrados) tipoOferta = 'semanal';
+    }
+
+    if (!dadosEncontrados) {
+        dadosEncontrados = await buscarPacoteNaTabela('tabela_precos', valorPagamento, pacoteInput);
         if (dadosEncontrados) tipoOferta = 'normal';
     }
 
@@ -250,7 +393,7 @@ async function identificarEProcessarPacote(valorPagamento, pacoteInput) {
     const valorFinal = dadosEncontrados?.valor || valorPagamento || 0;
 
     if (!tipoOferta || tipoOferta === 'normal') {
-        const pLower = nomePacoteFinal.toLowerCase();
+        const pLower = String(nomePacoteFinal).toLowerCase();
         if (pLower.includes('diamante')) tipoOferta = 'diamante';
         else if (pLower.includes('mensal') || pLower.includes('30 dias')) tipoOferta = 'mensal';
         else if (pLower.includes('semanal') || pLower.includes('7 dias')) tipoOferta = 'semanal';
@@ -357,6 +500,27 @@ async function verificarAdmin(groupJid, userJid) {
     }
 }
 
+// Insere registo dinâmico via .addtb criando a coluna automaticamente se ainda não existir
+async function inserirDinamicoAddTb(tabela, dadosObj) {
+    if (!TABELAS_PERMITIDAS_ADDTB.includes(tabela)) {
+        throw new Error('Tabela não permitida.');
+    }
+
+    const colunas = Object.keys(dadosObj);
+    const valores = Object.values(dadosObj);
+
+    for (const col of colunas) {
+        if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(col)) {
+            throw new Error(`Nome de coluna inválido: ${col}`);
+        }
+        await pool.query(`ALTER TABLE ${tabela} ADD COLUMN IF NOT EXISTS ${col} TEXT;`);
+    }
+
+    const placeholders = colunas.map((_, idx) => `$${idx + 1}`).join(', ');
+    const sql = `INSERT INTO ${tabela} (${colunas.join(', ')}) VALUES (${placeholders})`;
+    await pool.query(sql, valores);
+}
+
 async function processarMensagemRecebida(item) {
     const key = item?.key;
     const msgObj = item?.message;
@@ -446,7 +610,12 @@ async function processarMensagemRecebida(item) {
             const comando = sessao.comandoTemp;
             const resposta = text;
 
-            await supabase.from('comandos_customizados').upsert([{ comando, resposta }]);
+            await pool.query(
+                `INSERT INTO comandos_customizados (comando, resposta)
+                 VALUES ($1, $2)
+                 ON CONFLICT (comando) DO UPDATE SET resposta = EXCLUDED.resposta`,
+                [comando, resposta]
+            );
 
             sessao.acoesRealizadas.push({ tipo: 'adicao', comando, resposta });
             delete sessao.comandoTemp;
@@ -463,7 +632,7 @@ async function processarMensagemRecebida(item) {
         if (sessao.step === 'aguardando_comando_del') {
             const comandoDel = text.toLowerCase().trim();
 
-            await supabase.from('comandos_customizados').delete().eq('comando', comandoDel);
+            await pool.query('DELETE FROM comandos_customizados WHERE comando = $1', [comandoDel]);
 
             sessao.acoesRealizadas.push({ tipo: 'exclusao', comando: comandoDel });
             sessao.step = 'escolher_acao';
@@ -483,24 +652,13 @@ async function processarMensagemRecebida(item) {
 
         if (stb.step === 'escolher_tabela') {
             const op = parseInt(text, 10);
-            const tabelas = [
-                'tabela_precos',
-                'semanais',
-                'mensais',
-                'diamantes',
-                'comandos_customizados',
-                'transecoes_pendentes',
-                'fila_macrodroid',
-                'memoria_aguardando',
-                'pagamentos'
-            ];
 
-            if (isNaN(op) || op < 1 || op > tabelas.length) {
-                await enviarMensagemTexto(sender, `⚠️ Opção inválida. Responda com um número de 1 a ${tabelas.length}.`, { quotedKey: key });
+            if (isNaN(op) || op < 1 || op > TABELAS_PERMITIDAS_ADDTB.length) {
+                await enviarMensagemTexto(sender, `⚠️ Opção inválida. Responda com um número de 1 a ${TABELAS_PERMITIDAS_ADDTB.length}.`, { quotedKey: key });
                 return;
             }
 
-            stb.tabelaSelecionada = tabelas[op - 1];
+            stb.tabelaSelecionada = TABELAS_PERMITIDAS_ADDTB[op - 1];
             stb.step = 'informar_coluna1';
             await enviarMensagemTexto(
                 sender,
@@ -542,12 +700,11 @@ async function processarMensagemRecebida(item) {
                 const payload = {};
                 payload[stb.col1] = stb.val1;
 
-                const { error } = await supabase.from(stb.tabelaSelecionada).insert([payload]);
-
-                if (error) {
-                    await enviarMensagemTexto(sender, `❌ Erro ao inserir na tabela: ${error.message}`, { quotedKey: key });
-                } else {
+                try {
+                    await inserirDinamicoAddTb(stb.tabelaSelecionada, payload);
                     await enviarMensagemTexto(sender, `✅ Dados inseridos com sucesso na tabela *${stb.tabelaSelecionada}*!`, { quotedKey: key });
+                } catch (err) {
+                    await enviarMensagemTexto(sender, `❌ Erro ao inserir na tabela: ${err.message}`, { quotedKey: key });
                 }
                 delete sessoesTb[participante];
                 return;
@@ -571,12 +728,11 @@ async function processarMensagemRecebida(item) {
             payload[stb.col1] = stb.val1;
             payload[stb.col2] = stb.val2;
 
-            const { error } = await supabase.from(stb.tabelaSelecionada).insert([payload]);
-
-            if (error) {
-                await enviarMensagemTexto(sender, `❌ Erro ao inserir na tabela: ${error.message}`, { quotedKey: key });
-            } else {
+            try {
+                await inserirDinamicoAddTb(stb.tabelaSelecionada, payload);
                 await enviarMensagemTexto(sender, `✅ Registro adicionado com sucesso na tabela *${stb.tabelaSelecionada}*!`, { quotedKey: key });
+            } catch (err) {
+                await enviarMensagemTexto(sender, `❌ Erro ao inserir na tabela: ${err.message}`, { quotedKey: key });
             }
 
             delete sessoesTb[participante];
@@ -656,16 +812,31 @@ async function processarMensagemRecebida(item) {
             const numFila = matchNum[0];
             const nomeTabelaAlvo = `fila_macrodroid_${numFila}`;
 
+            if (!TABELAS_FILA.includes(nomeTabelaAlvo)) {
+                await enviarMensagemTexto(sender, '⚠️ Fila inválida. Use um número de 1 a 9.', { quotedKey: key });
+                return;
+            }
+
             if (comandoInput.startsWith('.ativafila')) {
                 memoriaFilas[nomeTabelaAlvo] = true;
-                await supabase.from('config_filas').upsert([{ nome_tabela: nomeTabelaAlvo, ativa: true }]);
+                await pool.query(
+                    `INSERT INTO config_filas (nome_tabela, ativa)
+                     VALUES ($1, TRUE)
+                     ON CONFLICT (nome_tabela) DO UPDATE SET ativa = TRUE`,
+                    [nomeTabelaAlvo]
+                );
                 await enviarMensagemTexto(sender, `✅ Fila ${numFila} (*${nomeTabelaAlvo}*) ATIVADA com sucesso!`, { quotedKey: key });
                 return;
             }
 
             if (comandoInput.startsWith('.desativafila')) {
                 memoriaFilas[nomeTabelaAlvo] = false;
-                await supabase.from('config_filas').upsert([{ nome_tabela: nomeTabelaAlvo, ativa: false }]);
+                await pool.query(
+                    `INSERT INTO config_filas (nome_tabela, ativa)
+                     VALUES ($1, FALSE)
+                     ON CONFLICT (nome_tabela) DO UPDATE SET ativa = FALSE`,
+                    [nomeTabelaAlvo]
+                );
                 await enviarMensagemTexto(sender, `🔴 Fila ${numFila} (*${nomeTabelaAlvo}*) DESATIVADA com sucesso!`, { quotedKey: key });
                 return;
             }
@@ -675,8 +846,10 @@ async function processarMensagemRecebida(item) {
 
                 let totalPendentes = 0;
                 try {
-                    const { count } = await supabase.from(nomeTabelaAlvo).select('*', { count: 'exact', head: true }).eq('status', 'pendente');
-                    totalPendentes = count || 0;
+                    const resCount = await pool.query(
+                        `SELECT COUNT(*)::int AS total FROM ${nomeTabelaAlvo} WHERE status = 'pendente'`
+                    );
+                    totalPendentes = resCount.rows[0]?.total || 0;
                 } catch {
                     totalPendentes = 0;
                 }
@@ -728,44 +901,48 @@ async function processarMensagemRecebida(item) {
                 }
             }
 
-            const { data: jaUsado } = await supabase
-                .from('memoria_aguardando')
-                .select('*')
-                .eq('referencia', refConfirmada)
-                .maybeSingle();
+            const resJaUsado = await pool.query(
+                'SELECT * FROM memoria_aguardando WHERE referencia = $1 LIMIT 1',
+                [refConfirmada]
+            );
 
-            if (jaUsado) {
+            if (resJaUsado.rows.length > 0) {
                 await sendMention(`❌ *Este comprovativo (${refConfirmada}) já foi processado anteriormente!*`);
                 return;
             }
 
-            const { data: txExistente } = await supabase
-                .from('transecoes_pendentes')
-                .select('*')
-                .eq('referencia', refConfirmada)
-                .maybeSingle();
+            const resTxExistente = await pool.query(
+                'SELECT * FROM transecoes_pendentes WHERE referencia = $1 LIMIT 1',
+                [refConfirmada]
+            );
+            const txExistente = resTxExistente.rows[0];
 
             if (!txExistente) {
-                await supabase.from('transecoes_pendentes').insert([{
-                    referencia: refConfirmada,
-                    valor: valorConfirmado,
-                    status: numeroVodacom ? 'processado' : 'em_uso'
-                }]);
+                await pool.query(
+                    'INSERT INTO transecoes_pendentes (referencia, valor, status) VALUES ($1, $2, $3)',
+                    [refConfirmada, valorConfirmado, numeroVodacom ? 'processado' : 'em_uso']
+                );
             } else {
-                await supabase.from('transecoes_pendentes').update({ status: numeroVodacom ? 'processado' : 'em_uso' }).eq('id', txExistente.id);
+                await pool.query(
+                    'UPDATE transecoes_pendentes SET status = $1 WHERE id = $2',
+                    [numeroVodacom ? 'processado' : 'em_uso', txExistente.id]
+                );
             }
 
             const clienteAlvo = clienteSender || participante;
 
             if (numeroVodacom) {
-                await supabase.from('memoria_aguardando').insert([{
-                    sender: clienteAlvo,
-                    valor: valorConfirmado,
-                    referencia: refConfirmada,
-                    status: 'usado',
-                    usado_por: `@${extrairNumeroLimpo(clienteAlvo)}`,
-                    data_uso: new Date().toISOString()
-                }]);
+                await pool.query(
+                    `INSERT INTO memoria_aguardando (sender, valor, referencia, status, usado_por, data_uso)
+                     VALUES ($1, $2, $3, 'usado', $4, $5)`,
+                    [
+                        clienteAlvo,
+                        valorConfirmado,
+                        refConfirmada,
+                        `@${extrairNumeroLimpo(clienteAlvo)}`,
+                        new Date().toISOString()
+                    ]
+                );
 
                 const pacoteIdentificado = await identificarEProcessarPacote(valorConfirmado, null);
 
@@ -795,12 +972,11 @@ async function processarMensagemRecebida(item) {
                 return;
             }
 
-            await supabase.from('memoria_aguardando').insert([{
-                sender: clienteAlvo,
-                valor: valorConfirmado,
-                referencia: refConfirmada,
-                status: 'pendente'
-            }]);
+            await pool.query(
+                `INSERT INTO memoria_aguardando (sender, valor, referencia, status)
+                 VALUES ($1, $2, $3, 'pendente')`,
+                [clienteAlvo, valorConfirmado, refConfirmada]
+            );
 
             const clienteTag = `@${extrairNumeroLimpo(clienteAlvo)}`;
             await enviarMensagemTexto(
@@ -911,7 +1087,7 @@ async function processarMensagemRecebida(item) {
             };
 
             const msgTabelas =
-                `📋 **ADICIONAR DADOS NO SUPABASE (.addtb)**\n\nEscolha a tabela que deseja modificar:\n\n` +
+                `📋 **ADICIONAR DADOS NO BANCO (.addtb)**\n\nEscolha a tabela que deseja modificar:\n\n` +
                 `1️⃣ \`tabela_precos\`\n2️⃣ \`semanais\`\n3️⃣ \`mensais\`\n4️⃣ \`diamantes\`\n` +
                 `5️⃣ \`comandos_customizados\`\n6️⃣ \`transecoes_pendentes\`\n7️⃣ \`fila_macrodroid\`\n` +
                 `8️⃣ \`memoria_aguardando\`\n9️⃣ \`pagamentos\``;
@@ -950,14 +1126,11 @@ async function processarMensagemRecebida(item) {
             if (referenciaFinal) {
                 referenciaFinal = referenciaFinal.replace(/\.$/, "").trim();
 
-                const { data: txEncontrada } = await supabase
-                    .from('transecoes_pendentes')
-                    .select('*')
-                    .eq('referencia', referenciaFinal)
-                    .eq('status', 'pendente')
-                    .maybeSingle();
-
-                transacaoReal = txEncontrada;
+                const resTx = await pool.query(
+                    `SELECT * FROM transecoes_pendentes WHERE referencia = $1 AND status = 'pendente' LIMIT 1`,
+                    [referenciaFinal]
+                );
+                transacaoReal = resTx.rows[0];
 
                 if (!transacaoReal) {
                     await sendMention(`❌ *Referência inválida ou já processada!* Verifique o código enviado.`);
@@ -970,23 +1143,28 @@ async function processarMensagemRecebida(item) {
             const pacoteIdentificado = await identificarEProcessarPacote(null, pacoteSolicitado);
 
             if (transacaoReal) {
-                await supabase.from('transecoes_pendentes').update({ status: 'processado' }).eq('id', transacaoReal.id);
+                await pool.query(
+                    `UPDATE transecoes_pendentes SET status = 'processado' WHERE id = $1`,
+                    [transacaoReal.id]
+                );
             } else {
-                await supabase.from('transecoes_pendentes').insert([{
-                    referencia: referenciaFinal,
-                    valor: pacoteIdentificado.valor,
-                    status: 'processado'
-                }]).select();
+                await pool.query(
+                    `INSERT INTO transecoes_pendentes (referencia, valor, status) VALUES ($1, $2, 'processado')`,
+                    [referenciaFinal, pacoteIdentificado.valor]
+                );
             }
 
-            await supabase.from('memoria_aguardando').insert([{
-                sender: participante,
-                valor: pacoteIdentificado.valor,
-                referencia: referenciaFinal,
-                status: 'usado',
-                usado_por: usuarioTag,
-                data_uso: new Date().toISOString()
-            }]);
+            await pool.query(
+                `INSERT INTO memoria_aguardando (sender, valor, referencia, status, usado_por, data_uso)
+                 VALUES ($1, $2, $3, 'usado', $4, $5)`,
+                [
+                    participante,
+                    pacoteIdentificado.valor,
+                    referenciaFinal,
+                    usuarioTag,
+                    new Date().toISOString()
+                ]
+            );
 
             if (pacoteIdentificado.tipo !== 'normal') {
                 let tituloMsg = "📦 *PACOTE PROCESSADO*";
@@ -1070,13 +1248,13 @@ async function processarMensagemRecebida(item) {
         }
 
         if (numDestino) {
-            const { data: pagamentoValido } = await supabase
-                .from('pagamentos')
-                .select('*')
-                .eq('numero', numDestino)
-                .maybeSingle();
+            const numSemPrefixo = numDestino.replace(/^258/, '');
+            const resPag = await pool.query(
+                'SELECT * FROM pagamentos WHERE numero = $1 OR numero = $2 OR numero = $3 LIMIT 1',
+                [numDestino, numSemPrefixo, `258${numSemPrefixo}`]
+            );
 
-            if (!pagamentoValido) {
+            if (resPag.rows.length === 0) {
                 await enviarMensagemTexto(
                     sender,
                     `❌ ${usuarioTag} *Comprovativo Rejeitado!*\n\n⚠️ O número de destino (\`${numDestino}\`) não consta nas contas autorizadas.`,
@@ -1089,7 +1267,7 @@ async function processarMensagemRecebida(item) {
         let referencia = text.match(/(Confirmado|ID da transacao)[:\s]+([A-Z0-9.]+)/i)?.[2] || "N/A";
         referencia = referencia.replace(/\.$/, "").trim();
 
-        let textoSemPara = text.replace(/para\s+(8[457]\d{7})/gi, 'REMOVIDO');
+        let textoSemPara = text.replace(/para\s+(258)?(8[457]\d{7})/gi, 'REMOVIDO');
         let numerosEncontrados = textoSemPara.match(/\b(8[45]\s*\d{3}\s*\d{4}|8[45]\d{7})\b/g) || [];
         let numeroVodacom = null;
 
@@ -1100,11 +1278,11 @@ async function processarMensagemRecebida(item) {
             }
         }
 
-        const { data: jaUsado } = await supabase
-            .from('memoria_aguardando')
-            .select('*')
-            .eq('referencia', referencia)
-            .maybeSingle();
+        const resJaUsado = await pool.query(
+            'SELECT * FROM memoria_aguardando WHERE referencia = $1 LIMIT 1',
+            [referencia]
+        );
+        const jaUsado = resJaUsado.rows[0];
 
         if (jaUsado) {
             const jidInjetar = jaUsado.sender || participante;
@@ -1119,12 +1297,11 @@ async function processarMensagemRecebida(item) {
             return;
         }
 
-        const { data: transacaoReal } = await supabase
-            .from('transecoes_pendentes')
-            .select('*')
-            .eq('referencia', referencia)
-            .eq('status', 'pendente')
-            .maybeSingle();
+        const resTransacao = await pool.query(
+            `SELECT * FROM transecoes_pendentes WHERE referencia = $1 AND status = 'pendente' LIMIT 1`,
+            [referencia]
+        );
+        const transacaoReal = resTransacao.rows[0];
 
         if (!transacaoReal) {
             await sendMention(`❌ *COMPROVATIVO INVÁLIDO OU NÃO ENCONTRADO!*\n\nVerifique se a referência está correcta ou se o pagamento já foi validado.`);
@@ -1132,16 +1309,22 @@ async function processarMensagemRecebida(item) {
         }
 
         if (numeroVodacom) {
-            await supabase.from('memoria_aguardando').insert([{
-                sender: participante,
-                valor: transacaoReal.valor,
-                referencia: referencia,
-                status: 'usado',
-                usado_por: usuarioTag,
-                data_uso: new Date().toISOString()
-            }]);
+            await pool.query(
+                `INSERT INTO memoria_aguardando (sender, valor, referencia, status, usado_por, data_uso)
+                 VALUES ($1, $2, $3, 'usado', $4, $5)`,
+                [
+                    participante,
+                    transacaoReal.valor,
+                    referencia,
+                    usuarioTag,
+                    new Date().toISOString()
+                ]
+            );
 
-            await supabase.from('transecoes_pendentes').update({ status: 'processado' }).eq('id', transacaoReal.id);
+            await pool.query(
+                `UPDATE transecoes_pendentes SET status = 'processado' WHERE id = $1`,
+                [transacaoReal.id]
+            );
 
             const pacoteIdentificado = await identificarEProcessarPacote(transacaoReal.valor, null);
 
@@ -1171,14 +1354,16 @@ async function processarMensagemRecebida(item) {
             return;
         }
 
-        await supabase.from('memoria_aguardando').insert([{
-            sender: participante,
-            valor: transacaoReal.valor,
-            referencia: referencia,
-            status: 'pendente'
-        }]);
+        await pool.query(
+            `INSERT INTO memoria_aguardando (sender, valor, referencia, status)
+             VALUES ($1, $2, $3, 'pendente')`,
+            [participante, transacaoReal.valor, referencia]
+        );
 
-        await supabase.from('transecoes_pendentes').update({ status: 'em_uso' }).eq('id', transacaoReal.id);
+        await pool.query(
+            `UPDATE transecoes_pendentes SET status = 'em_uso' WHERE id = $1`,
+            [transacaoReal.id]
+        );
 
         await sendMention(`✅ *Comprovativo aprovado!*\nEnvie o número Vodacom agora para concluir.`);
         return;
@@ -1188,14 +1373,13 @@ async function processarMensagemRecebida(item) {
     const numeroLimpoText = text.replace(/\D/g, '');
 
     if (numeroLimpoText.length >= 8 && numeroLimpoText.length <= 9) {
-        const { data: mem } = await supabase
-            .from('memoria_aguardando')
-            .select('*')
-            .eq('sender', participante)
-            .eq('status', 'pendente')
-            .order('id', { ascending: false })
-            .limit(1)
-            .maybeSingle();
+        const resMem = await pool.query(
+            `SELECT * FROM memoria_aguardando
+             WHERE sender = $1 AND status = 'pendente'
+             ORDER BY id DESC LIMIT 1`,
+            [participante]
+        );
+        const mem = resMem.rows[0];
 
         if (!mem) {
             await sendMention(`*Envie comprovativo*`);
@@ -1213,15 +1397,17 @@ async function processarMensagemRecebida(item) {
             return;
         }
 
-        await supabase.from('memoria_aguardando').update({
-            status: 'usado',
-            usado_por: usuarioTag,
-            data_uso: new Date().toISOString()
-        }).eq('id', mem.id);
+        await pool.query(
+            `UPDATE memoria_aguardando
+             SET status = 'usado', usado_por = $1, data_uso = $2
+             WHERE id = $3`,
+            [usuarioTag, new Date().toISOString(), mem.id]
+        );
 
-        await supabase.from('transecoes_pendentes').update({
-            status: 'processado'
-        }).eq('referencia', mem.referencia);
+        await pool.query(
+            `UPDATE transecoes_pendentes SET status = 'processado' WHERE referencia = $1`,
+            [mem.referencia]
+        );
 
         const pacoteIdentificado = await identificarEProcessarPacote(mem.valor, null);
 
@@ -1256,34 +1442,34 @@ async function processarMensagemRecebida(item) {
 
     const palavrasTabela = ['tabela', 'preço', 'precos', 'preco', 'valores', 'valor', 'quanto custa', 'pacotes'];
     if (palavrasTabela.some(p => cmd.includes(p))) {
-        const { data: resTabela } = await supabase.from('comandos_customizados').select('resposta').eq('comando', 'tabela').maybeSingle();
-        if (resTabela?.resposta) {
-            await sendMention(resTabela.resposta);
+        const resTabela = await pool.query(`SELECT resposta FROM comandos_customizados WHERE comando = 'tabela' LIMIT 1`);
+        if (resTabela.rows[0]?.resposta) {
+            await sendMention(resTabela.rows[0].resposta);
             return;
         }
     }
 
     const palavrasPagamento = ['pagamento', 'pagar', 'como pagar', 'm-pesa', 'mpesa', 'e-mola', 'emola', 'conta'];
     if (palavrasPagamento.some(p => cmd.includes(p))) {
-        const { data: resPagamento } = await supabase.from('comandos_customizados').select('resposta').eq('comando', 'pagamento').maybeSingle();
-        if (resPagamento?.resposta) {
-            await sendMention(resPagamento.resposta);
+        const resPagamento = await pool.query(`SELECT resposta FROM comandos_customizados WHERE comando = 'pagamento' LIMIT 1`);
+        if (resPagamento.rows[0]?.resposta) {
+            await sendMention(resPagamento.rows[0].resposta);
             return;
         }
     }
 
     const palavrasComo = ['como', 'como comprar', 'como fazer para adquirir', 'adquirir', 'passos'];
     if (palavrasComo.some(p => cmd.includes(p))) {
-        const { data: resComo } = await supabase.from('comandos_customizados').select('resposta').eq('comando', 'como').maybeSingle();
-        if (resComo?.resposta) {
-            await sendMention(resComo.resposta);
+        const resComo = await pool.query(`SELECT resposta FROM comandos_customizados WHERE comando = 'como' LIMIT 1`);
+        if (resComo.rows[0]?.resposta) {
+            await sendMention(resComo.rows[0].resposta);
             return;
         }
     }
 
-    const { data: resGeral } = await supabase.from('comandos_customizados').select('resposta').eq('comando', cmd).maybeSingle();
-    if (resGeral?.resposta) {
-        await sendMention(resGeral.resposta);
+    const resGeral = await pool.query(`SELECT resposta FROM comandos_customizados WHERE comando = $1 LIMIT 1`, [cmd]);
+    if (resGeral.rows[0]?.resposta) {
+        await sendMention(resGeral.rows[0].resposta);
         return;
     }
 }
@@ -1294,24 +1480,25 @@ async function processarMensagemRecebida(item) {
 function iniciarMonitorMacrodroid() {
     setInterval(async () => {
         try {
-            const { data: concluidosMacro, error: errMacro } = await supabase
-                .from('historico_concluidos')
-                .select('*');
+            const resMacro = await pool.query('SELECT * FROM historico_concluidos');
+            const concluidosMacro = resMacro.rows;
 
-            if (errMacro || !concluidosMacro || concluidosMacro.length === 0) return;
+            if (!concluidosMacro || concluidosMacro.length === 0) return;
 
             for (const itemMacro of concluidosMacro) {
                 let tabelaEncontrada = 'fila_macrodroid';
                 if (itemMacro.referencia) {
                     const refLimpa = itemMacro.referencia.trim();
                     for (const tabela of TABELAS_FILA) {
-                        const { data: updateRes } = await supabase
-                            .from(tabela)
-                            .update({ status: 'concluido' })
-                            .ilike('referencia', `%${refLimpa}%`)
-                            .select();
+                        const updateRes = await pool.query(
+                            `UPDATE ${tabela}
+                             SET status = 'concluido'
+                             WHERE referencia ILIKE $1
+                             RETURNING id`,
+                            [`%${refLimpa}%`]
+                        );
 
-                        if (updateRes && updateRes.length > 0) {
+                        if (updateRes.rows && updateRes.rows.length > 0) {
                             tabelaEncontrada = tabela;
                             break;
                         }
@@ -1324,14 +1511,12 @@ function iniciarMonitorMacrodroid() {
                 let clienteSender = itemMacro.sender || null;
 
                 if (!clienteSender && refTransacao !== 'N/A') {
-                    const { data: dadosMemoria } = await supabase
-                        .from('memoria_aguardando')
-                        .select('sender')
-                        .eq('referencia', refTransacao)
-                        .maybeSingle();
-
-                    if (dadosMemoria) {
-                        clienteSender = dadosMemoria.sender;
+                    const resMem = await pool.query(
+                        'SELECT sender FROM memoria_aguardando WHERE referencia = $1 LIMIT 1',
+                        [refTransacao]
+                    );
+                    if (resMem.rows[0]) {
+                        clienteSender = resMem.rows[0].sender;
                     }
                 }
 
@@ -1339,14 +1524,13 @@ function iniciarMonitorMacrodroid() {
 
                 if (!itemMacro.grupo_id && refTransacao !== 'N/A') {
                     for (const tabela of TABELAS_FILA) {
-                        const { data: dadosFila } = await supabase
-                            .from(tabela)
-                            .select('grupo_id')
-                            .ilike('referencia', `%${refTransacao}%`)
-                            .maybeSingle();
+                        const resFila = await pool.query(
+                            `SELECT grupo_id FROM ${tabela} WHERE referencia ILIKE $1 LIMIT 1`,
+                            [`%${refTransacao}%`]
+                        );
 
-                        if (dadosFila && dadosFila.grupo_id) {
-                            grupoJid = dadosFila.grupo_id;
+                        if (resFila.rows[0]?.grupo_id) {
+                            grupoJid = resFila.rows[0].grupo_id;
                             break;
                         }
                     }
@@ -1370,10 +1554,7 @@ function iniciarMonitorMacrodroid() {
                 await enviarMensagemTexto(grupoJid, mensagemSucesso, { mentions: mentionsList });
                 console.log(`Transação ${refTransacao} notificada com sucesso no grupo ${grupoJid}!`);
 
-                await supabase
-                    .from('historico_concluidos')
-                    .delete()
-                    .eq('id', itemMacro.id);
+                await pool.query('DELETE FROM historico_concluidos WHERE id = $1', [itemMacro.id]);
             }
         } catch (err) {
             console.log("Erro no monitor do MacroDroid:", err);
@@ -1388,7 +1569,7 @@ function iniciarServidorWebhook() {
     const server = http.createServer(async (req, res) => {
         if (req.method === 'GET' && (req.url === '/' || req.url === '/health')) {
             res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ status: 'online', service: 'AUTO_BOT', provider: 'evolution-api' }));
+            res.end(JSON.stringify({ status: 'online', service: 'AUTO_BOT', db: 'railway-postgres', provider: 'evolution-api' }));
             return;
         }
 
@@ -1431,11 +1612,12 @@ function iniciarServidorWebhook() {
     });
 
     server.listen(PORT, '0.0.0.0', () => {
-        console.log(`🤖 AUTO_BOT ONLINE NA PORTA ${PORT} (EVOLUTION API) ✅`);
+        console.log(`🤖 AUTO_BOT ONLINE NA PORTA ${PORT} (POSTGRES + EVOLUTION API) ✅`);
     });
 }
 
 async function startBot() {
+    await inicializarBancoDados();
     await carregarConfigFilas();
     iniciarServidorWebhook();
     iniciarMonitorMacrodroid();
