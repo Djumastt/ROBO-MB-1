@@ -48,6 +48,7 @@ const GRUPO_PERMITIDO_ID = "120363431552165371@g.us";
 
 const sessoesAdmin = {};
 const sessoesTb = {};
+let ultimaDataRelatorioDiarioEnviado = '';
 
 // Lista de todas as tabelas de fila (Índice 0 é a Mãe)
 const TABELAS_FILA = [
@@ -72,7 +73,8 @@ const TABELAS_PERMITIDAS_ADDTB = [
     'transecoes_pendentes',
     'fila_macrodroid',
     'memoria_aguardando',
-    'pagamentos'
+    'pagamentos',
+    'vendas_clientes'
 ];
 
 let indiceUltimaFila = 0;
@@ -186,6 +188,31 @@ async function inicializarBancoDados() {
         );
     `);
 
+    await pool.query(`
+        CREATE TABLE IF NOT EXISTS vendas_clientes (
+            id SERIAL PRIMARY KEY,
+            cliente_id TEXT,
+            telefone TEXT,
+            pacote TEXT,
+            megas_mb NUMERIC DEFAULT 0,
+            data_dia TEXT,
+            semana_chave TEXT,
+            mes_chave TEXT,
+            referencia TEXT,
+            criado_em TIMESTAMP DEFAULT NOW()
+        );
+    `);
+
+    await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS cliente_id TEXT;`);
+    await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS telefone TEXT;`);
+    await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS pacote TEXT;`);
+    await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS megas_mb NUMERIC DEFAULT 0;`);
+    await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS data_dia TEXT;`);
+    await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS semana_chave TEXT;`);
+    await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS mes_chave TEXT;`);
+    await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS referencia TEXT;`);
+    await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS criado_em TIMESTAMP DEFAULT NOW();`);
+
     // Garante o registo inicial da fila mãe em config_filas
     await pool.query(`
         INSERT INTO config_filas (nome_tabela, ativa)
@@ -194,6 +221,182 @@ async function inicializarBancoDados() {
     `);
 
     console.log("✅ Tabelas e colunas criadas/verificadas com sucesso no Postgres!");
+}
+
+// ==========================================
+// DATAS, SEMANAS, MESES E CONVERSÃO DE MB
+// ==========================================
+function obterPartesDataMaputo(dateObj = new Date()) {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Africa/Maputo',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        weekday: 'short',
+        hour12: false
+    }).formatToParts(dateObj);
+
+    const map = {};
+    for (const p of parts) {
+        if (p.type !== 'literal') map[p.type] = p.value;
+    }
+
+    const ano = parseInt(map.year, 10);
+    const mes = parseInt(map.month, 10);
+    const dia = parseInt(map.day, 10);
+    const hora = parseInt(map.hour, 10);
+    const minuto = parseInt(map.minute, 10);
+    const segundo = parseInt(map.second, 10);
+
+    const utcDate = new Date(Date.UTC(ano, mes - 1, dia));
+    const diaSemana = utcDate.getUTCDay(); // 0 = Dom, 1 = Seg ... 6 = Sab
+    const ultimoDiaMes = new Date(Date.UTC(ano, mes, 0)).getUTCDate();
+
+    const dataDia = `${String(ano).padStart(4, '0')}-${String(mes).padStart(2, '0')}-${String(dia).padStart(2, '0')}`;
+    const mesChave = `${String(ano).padStart(4, '0')}-${String(mes).padStart(2, '0')}`;
+
+    const thursday = new Date(utcDate);
+    thursday.setUTCDate(utcDate.getUTCDate() + (4 - (diaSemana || 7)));
+    const yearStart = new Date(Date.UTC(thursday.getUTCFullYear(), 0, 1));
+    const weekNo = Math.ceil((((thursday - yearStart) / 86400000) + 1) / 7);
+    const semanaChave = `${thursday.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+
+    return {
+        ano,
+        mes,
+        dia,
+        hora,
+        minuto,
+        segundo,
+        diaSemana,
+        ultimoDiaMes,
+        dataDia,
+        mesChave,
+        semanaChave,
+        isFimDeSemana: diaSemana === 0 || diaSemana === 6,
+        isFimDoMes: dia === ultimoDiaMes,
+        isAposDuasSemanas: dia > 14
+    };
+}
+
+function extrairMegasEmMb(pacoteTexto) {
+    if (!pacoteTexto) return 0;
+    const str = String(pacoteTexto).replace(',', '.').trim();
+
+    const matchGb = str.match(/(\d+(?:\.\d+)?)\s*GB/i);
+    if (matchGb) {
+        return Math.round(parseFloat(matchGb[1]) * 1024);
+    }
+
+    const matchMb = str.match(/(\d+(?:\.\d+)?)\s*MB/i);
+    if (matchMb) {
+        return Math.round(parseFloat(matchMb[1]));
+    }
+
+    const matchNum = str.match(/^(\d+(?:\.\d+)?)$/);
+    if (matchNum) {
+        return Math.round(parseFloat(matchNum[1]));
+    }
+
+    return 0;
+}
+
+function formatarMbLegivel(totalMb) {
+    const mbNum = Number(totalMb || 0);
+    if (mbNum >= 1024) {
+        const gb = (mbNum / 1024).toFixed(2).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1');
+        return `${gb}GB (${mbNum}MB)`;
+    }
+    return `${mbNum}MB`;
+}
+
+async function registarCompraCliente(clienteJid, telefone, pacote, referencia = 'N/A') {
+    try {
+        const idClienteLimpo = extrairNumeroLimpo(clienteJid) || String(clienteJid || 'desconhecido');
+        const mbComprados = extrairMegasEmMb(pacote);
+        const infoData = obterPartesDataMaputo();
+
+        await pool.query(
+            `INSERT INTO vendas_clientes (cliente_id, telefone, pacote, megas_mb, data_dia, semana_chave, mes_chave, referencia)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [
+                idClienteLimpo,
+                telefone || null,
+                pacote || 'N/A',
+                mbComprados,
+                infoData.dataDia,
+                infoData.semanaChave,
+                infoData.mesChave,
+                referencia || 'N/A'
+            ]
+        );
+    } catch (err) {
+        console.log("Erro ao registar compra em vendas_clientes:", err);
+    }
+}
+
+async function buscarTopCompradores(filtroColuna, filtroValor) {
+    const { rows } = await pool.query(
+        `SELECT cliente_id, COALESCE(SUM(megas_mb), 0)::numeric AS total_mb
+         FROM vendas_clientes
+         WHERE ${filtroColuna} = $1
+         GROUP BY cliente_id
+         ORDER BY total_mb DESC, cliente_id ASC
+         LIMIT 3`,
+        [filtroValor]
+    );
+    return rows || [];
+}
+
+async function buscarTotalMbDia(dataDia) {
+    const { rows } = await pool.query(
+        `SELECT COALESCE(SUM(megas_mb), 0)::numeric AS total_mb
+         FROM vendas_clientes
+         WHERE data_dia = $1`,
+        [dataDia]
+    );
+    return Number(rows[0]?.total_mb || 0);
+}
+
+function formatarListaTop3(rowsTop3, vazioTexto = 'Sem compras registadas.') {
+    if (!rowsTop3 || rowsTop3.length === 0) return vazioTexto;
+    const medalhas = ['🥇 1º', '🥈 2º', '🥉 3º'];
+    return rowsTop3
+        .map((r, idx) => `${medalhas[idx] || `${idx + 1}º`} ID *${r.cliente_id}* — *${formatarMbLegivel(r.total_mb)}*`)
+        .join('\n');
+}
+
+async function enviarRelatorioDiario2359(dataDia) {
+    const totalMbDia = await buscarTotalMbDia(dataDia);
+    const top3Dia = await buscarTopCompradores('data_dia', dataDia);
+
+    const textoRelatorio =
+        `📊 *RELATÓRIO DE COMPRAS DO DIA (${dataDia})*\n` +
+        `🕒 *Fecho das 23:59:59*\n\n` +
+        `📦 *Total Comprado no Dia:* *${formatarMbLegivel(totalMbDia)}*\n\n` +
+        `🏆 *MELHORES 3 COMPRADORES DO DIA:*\n` +
+        `${formatarListaTop3(top3Dia, 'Nenhuma compra registada hoje.')}`;
+
+    await enviarMensagemTexto(GRUPO_PERMITIDO_ID, textoRelatorio);
+}
+
+function iniciarMonitorRelatorioDiario() {
+    setInterval(async () => {
+        try {
+            const agora = obterPartesDataMaputo();
+            if (agora.hora === 23 && agora.minuto === 59 && agora.segundo === 59) {
+                if (ultimaDataRelatorioDiarioEnviado !== agora.dataDia) {
+                    ultimaDataRelatorioDiarioEnviado = agora.dataDia;
+                    await enviarRelatorioDiario2359(agora.dataDia);
+                }
+            }
+        } catch (err) {
+            console.log("Erro no monitor do relatório diário 23:59:59:", err);
+        }
+    }, 1000);
 }
 
 // ==========================================
@@ -725,6 +928,12 @@ async function inserirNaFilaAtiva(dadosPedido) {
                 dadosPedido.referencia,
                 dadosPedido.grupo_id
             ]
+        );
+        await registarCompraCliente(
+            dadosPedido.sender,
+            dadosPedido.telefone,
+            dadosPedido.pacote,
+            dadosPedido.referencia
         );
         console.log(`Pedido direcionado com sucesso para a tabela: ${tabelaDestino}`);
     } catch (error) {
@@ -1293,6 +1502,35 @@ async function processarMensagemRecebida(item) {
 
         const comandoInput = text.trim().toLowerCase();
 
+        if (comandoInput === '.ver') {
+            const infoData = obterPartesDataMaputo();
+            const totalHojeMb = await buscarTotalMbDia(infoData.dataDia);
+            const top3Hoje = await buscarTopCompradores('data_dia', infoData.dataDia);
+
+            let msgVer =
+                `📈 *RESUMO DE COMPRAS (${infoData.dataDia})*\n` +
+                `📦 *Total Comprado Hoje:* *${formatarMbLegivel(totalHojeMb)}*\n\n` +
+                `🏆 *TOP 3 COMPRADORES DO DIA:*\n` +
+                `${formatarListaTop3(top3Hoje, 'Sem compras hoje.')}\n\n`;
+
+            if (infoData.isFimDoMes) {
+                const top3Mes = await buscarTopCompradores('mes_chave', infoData.mesChave);
+                msgVer += `🗓️ *FIM DO MÊS — TOP 3 COMPRADORES DO MÊS (${infoData.mesChave}):*\n` +
+                          `${formatarListaTop3(top3Mes, 'Sem compras registadas no mês.')}`;
+            } else if (infoData.isAposDuasSemanas) {
+                msgVer += `⏳ *Ranking Semanal:* Após duas semanas no mês, não conta ranking semanal intermédio (apenas no fim do mês).`;
+            } else if (infoData.isFimDeSemana) {
+                const top3Semana = await buscarTopCompradores('semana_chave', infoData.semanaChave);
+                msgVer += `📅 *FIM DE SEMANA — TOP 3 COMPRADORES DA SEMANA (${infoData.semanaChave}):*\n` +
+                          `${formatarListaTop3(top3Semana, 'Sem compras registadas na semana.')}`;
+            } else {
+                msgVer += `📅 *Ranking Semanal:* Disponível no fim de semana (e no fim do mês para o ranking mensal).`;
+            }
+
+            await enviarMensagemTexto(sender, msgVer, { quotedKey: key });
+            return;
+        }
+
         if (comandoInput === '.link') {
             try {
                 const linkGrupo = await obterLinkConviteGrupo(sender);
@@ -1598,6 +1836,7 @@ async function processarMensagemRecebida(item) {
                 );
 
                 const pacoteIdentificado = await identificarEProcessarPacote(valorConfirmado, null);
+                await registarCompraCliente(clienteAlvo, numeroVodacom, pacoteIdentificado.megas, refConfirmada);
 
                 if (pacoteIdentificado.tipo !== 'normal') {
                     let tituloMsg = "📦 *PACOTE PROCESSADO*";
@@ -1756,7 +1995,7 @@ async function processarMensagemRecebida(item) {
                 `📋 **ADICIONAR DADOS NO BANCO (.addtb)**\n\nEscolha a tabela que deseja modificar:\n\n` +
                 `1️⃣ \`tabela_precos\`\n2️⃣ \`semanais\`\n3️⃣ \`mensais\`\n4️⃣ \`diamantes\`\n` +
                 `5️⃣ \`comandos_customizados\`\n6️⃣ \`transecoes_pendentes\`\n7️⃣ \`fila_macrodroid\`\n` +
-                `8️⃣ \`memoria_aguardando\`\n9️⃣ \`pagamentos\``;
+                `8️⃣ \`memoria_aguardando\`\n9️⃣ \`pagamentos\`\n🔟 \`vendas_clientes\``;
 
             await enviarMensagemTexto(sender, msgTabelas, { quotedKey: key });
             return;
@@ -1834,6 +2073,8 @@ async function processarMensagemRecebida(item) {
             );
 
             if (pacoteIdentificado.tipo !== 'normal') {
+                await registarCompraCliente(participante, telefoneSolicitado, pacoteIdentificado.megas, referenciaFinal);
+
                 let tituloMsg = "📦 *PACOTE PROCESSADO*";
                 if (pacoteIdentificado.tipo === 'diamante') tituloMsg = "💎 *PACOTE DIAMANTE PROCESSADO*";
                 else if (pacoteIdentificado.tipo === 'mensal') tituloMsg = "📅 *PACOTE MENSAL PROCESSADO*";
@@ -2040,6 +2281,8 @@ async function processarMensagemRecebida(item) {
             const pacoteIdentificado = await identificarEProcessarPacote(transacaoReal.valor, null);
 
             if (pacoteIdentificado.tipo !== 'normal') {
+                await registarCompraCliente(participante, numeroVodacom, pacoteIdentificado.megas, referencia);
+
                 let tituloMsg = "📦 *PACOTE PROCESSADO*";
                 if (pacoteIdentificado.tipo === 'diamante') tituloMsg = "💎 *PACOTE DIAMANTE PROCESSADO*";
                 else if (pacoteIdentificado.tipo === 'mensal') tituloMsg = "📅 *PACOTE MENSAL PROCESSADO*";
@@ -2124,6 +2367,8 @@ async function processarMensagemRecebida(item) {
         const pacoteIdentificado = await identificarEProcessarPacote(mem.valor, null);
 
         if (pacoteIdentificado.tipo !== 'normal') {
+            await registarCompraCliente(participante, numeroLimpoText, pacoteIdentificado.megas, mem.referencia);
+
             let tituloMsg = "📦 *PACOTE PROCESSADO*";
             if (pacoteIdentificado.tipo === 'diamante') tituloMsg = "💎 *PACOTE DIAMANTE PROCESSADO*";
             else if (pacoteIdentificado.tipo === 'mensal') tituloMsg = "📅 *PACOTE MENSAL PROCESSADO*";
@@ -2422,6 +2667,7 @@ async function startBot() {
     iniciarServidorWebhook();
     iniciarMonitorMacrodroid();
     iniciarMonitorConfirmacoesPendentes();
+    iniciarMonitorRelatorioDiario();
 }
 
 startBot();
