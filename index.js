@@ -250,6 +250,13 @@ function obterContextInfoMensagem(msgObj, item = null) {
     );
 }
 
+function extrairReferenciaComprovativo(texto) {
+    if (!texto) return 'N/A';
+    const match = texto.match(/(?:Confirmado|ID da transacao)[:\s]+([A-Za-z0-9._-]+)/i);
+    if (!match || !match[1]) return 'N/A';
+    return match[1].replace(/\.+$/, '').trim();
+}
+
 async function enviarMensagemTexto(jid, texto, opcoes = {}) {
     const payload = {
         number: formatarNumeroParaEvo(jid),
@@ -560,8 +567,8 @@ async function buscarRegistoComprovativoUsado(referencia) {
     if (!referencia || referencia === 'N/A') return null;
 
     const resMem = await pool.query(
-        'SELECT * FROM memoria_aguardando WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) ORDER BY id DESC LIMIT 1',
-        [referencia]
+        'SELECT * FROM memoria_aguardando WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) AND status = $2 ORDER BY id DESC LIMIT 1',
+        [referencia, 'usado']
     );
     if (resMem.rows[0]) {
         return {
@@ -572,7 +579,7 @@ async function buscarRegistoComprovativoUsado(referencia) {
     }
 
     const resTx = await pool.query(
-        `SELECT * FROM transecoes_pendentes WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) AND status <> 'pendente' ORDER BY id DESC LIMIT 1`,
+        `SELECT * FROM transecoes_pendentes WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) AND status = 'processado' ORDER BY id DESC LIMIT 1`,
         [referencia]
     );
     if (resTx.rows[0]) {
@@ -581,32 +588,6 @@ async function buscarRegistoComprovativoUsado(referencia) {
             usado_por: '@Cliente',
             data_uso: resTx.rows[0].criado_em ? new Date(resTx.rows[0].criado_em).toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' }) : 'N/A'
         };
-    }
-
-    const resHist = await pool.query(
-        `SELECT * FROM historico_concluidos WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) ORDER BY id DESC LIMIT 1`,
-        [referencia]
-    );
-    if (resHist.rows[0]) {
-        return {
-            sender: resHist.rows[0].sender || null,
-            usado_por: resHist.rows[0].sender ? `@${extrairNumeroLimpo(resHist.rows[0].sender)}` : '@Cliente',
-            data_uso: 'N/A'
-        };
-    }
-
-    for (const tabelaFila of TABELAS_FILA) {
-        const resFila = await pool.query(
-            `SELECT * FROM ${tabelaFila} WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) ORDER BY id DESC LIMIT 1`,
-            [referencia]
-        );
-        if (resFila.rows[0]) {
-            return {
-                sender: resFila.rows[0].sender || null,
-                usado_por: resFila.rows[0].sender ? `@${extrairNumeroLimpo(resFila.rows[0].sender)}` : '@Cliente',
-                data_uso: resFila.rows[0].criado_em ? new Date(resFila.rows[0].criado_em).toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' }) : 'N/A'
-            };
-        }
     }
 
     return null;
@@ -972,8 +953,7 @@ async function processarMensagemRecebida(item) {
                 return;
             }
 
-            let refConfirmada = textoCitado.match(/(Confirmado|ID da transacao)[:\s]+([A-Z0-9.]+)/i)?.[2] || "N/A";
-            refConfirmada = refConfirmada.replace(/\.$/, "").trim();
+            const refConfirmada = extrairReferenciaComprovativo(textoCitado);
 
             let valorConfirmado = 0;
             const matchValor = textoCitado.match(/(\d+(\.\d+)?)\s*MT/i);
@@ -1006,7 +986,7 @@ async function processarMensagemRecebida(item) {
             }
 
             const resTxExistente = await pool.query(
-                'SELECT * FROM transecoes_pendentes WHERE referencia = $1 LIMIT 1',
+                'SELECT * FROM transecoes_pendentes WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) LIMIT 1',
                 [refConfirmada]
             );
             const txExistente = resTxExistente.rows[0];
@@ -1379,8 +1359,7 @@ async function processarMensagemRecebida(item) {
             }
         }
 
-        let referencia = text.match(/(Confirmado|ID da transacao)[:\s]+([A-Z0-9.]+)/i)?.[2] || "N/A";
-        referencia = referencia.replace(/\.$/, "").trim();
+        const referencia = extrairReferenciaComprovativo(text);
 
         let textoSemPara = text.replace(/para\s+(258)?(8[457]\d{7})/gi, 'REMOVIDO');
         let numerosEncontrados = textoSemPara.match(/\b(8[45]\s*\d{3}\s*\d{4}|8[45]\d{7})\b/g) || [];
