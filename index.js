@@ -577,12 +577,34 @@ async function buscarRegistoComprovativoUsado(referencia) {
     if (resMem.rows[0]) {
         const row = resMem.rows[0];
         return {
+            sender: row.sender || null,
             usado_por: row.usado_por || (row.sender ? `@${extrairNumeroLimpo(row.sender)}` : '@Cliente'),
             data_uso: row.data_uso || 'N/A'
         };
     }
 
     return null;
+}
+
+async function enviarAvisoComprovativoUsado(sender, participante, usuarioTag, jaUsado) {
+    const tagOriginal = jaUsado.usado_por || usuarioTag;
+    const textoAviso =
+        `❌ ${usuarioTag} *Comprovativo já utilizado!*\n\n` +
+        `👤 Utilizado por: ${tagOriginal}\n` +
+        `📅 Data: ${jaUsado.data_uso}\n\n` +
+        `Este comprovativo não pode ser processado novamente.`;
+
+    const mencoesAlvo = [...new Set([participante, jaUsado.sender].filter(Boolean))];
+
+    try {
+        await enviarMensagemTexto(sender, textoAviso, { mentions: mencoesAlvo });
+    } catch {
+        try {
+            await enviarMensagemTexto(sender, textoAviso, { mentions: [participante].filter(Boolean) });
+        } catch {
+            await enviarMensagemTexto(sender, textoAviso);
+        }
+    }
 }
 
 async function processarMensagemRecebida(item) {
@@ -966,13 +988,7 @@ async function processarMensagemRecebida(item) {
             const jaUsadoConf = await buscarRegistoComprovativoUsado(refConfirmada);
 
             if (jaUsadoConf) {
-                const textoAviso =
-                    `❌ ${usuarioTag} *Comprovativo já utilizado!*\n\n` +
-                    `👤 Utilizado por: ${jaUsadoConf.usado_por}\n` +
-                    `📅 Data: ${jaUsadoConf.data_uso}\n\n` +
-                    `Este comprovativo não pode ser processado novamente.`;
-
-                await enviarMensagemTexto(sender, textoAviso);
+                await enviarAvisoComprovativoUsado(sender, participante, usuarioTag, jaUsadoConf);
                 return;
             }
 
@@ -1366,13 +1382,7 @@ async function processarMensagemRecebida(item) {
         const jaUsado = await buscarRegistoComprovativoUsado(referencia);
 
         if (jaUsado) {
-            const textoAviso =
-                `❌ ${usuarioTag} *Comprovativo já utilizado!*\n\n` +
-                `👤 Utilizado por: ${jaUsado.usado_por}\n` +
-                `📅 Data: ${jaUsado.data_uso}\n\n` +
-                `Este comprovativo não pode ser processado novamente.`;
-
-            await enviarMensagemTexto(sender, textoAviso);
+            await enviarAvisoComprovativoUsado(sender, participante, usuarioTag, jaUsado);
             return;
         }
 
