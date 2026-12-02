@@ -567,26 +567,18 @@ async function buscarRegistoComprovativoUsado(referencia) {
     if (!referencia || referencia === 'N/A') return null;
 
     const resMem = await pool.query(
-        'SELECT * FROM memoria_aguardando WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) AND status = $2 ORDER BY id DESC LIMIT 1',
-        [referencia, 'usado']
+        `SELECT * FROM memoria_aguardando
+         WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1))
+         AND status = 'usado'
+         ORDER BY id DESC LIMIT 1`,
+        [String(referencia).trim()]
     );
-    if (resMem.rows[0]) {
-        return {
-            sender: resMem.rows[0].sender || null,
-            usado_por: resMem.rows[0].usado_por || (resMem.rows[0].sender ? `@${extrairNumeroLimpo(resMem.rows[0].sender)}` : '@Cliente'),
-            data_uso: resMem.rows[0].data_uso || new Date().toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' })
-        };
-    }
 
-    const resTx = await pool.query(
-        `SELECT * FROM transecoes_pendentes WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) AND status = 'processado' ORDER BY id DESC LIMIT 1`,
-        [referencia]
-    );
-    if (resTx.rows[0]) {
+    if (resMem.rows[0]) {
+        const row = resMem.rows[0];
         return {
-            sender: null,
-            usado_por: '@Cliente',
-            data_uso: resTx.rows[0].criado_em ? new Date(resTx.rows[0].criado_em).toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' }) : 'N/A'
+            usado_por: row.usado_por || (row.sender ? `@${extrairNumeroLimpo(row.sender)}` : '@Cliente'),
+            data_uso: row.data_uso || 'N/A'
         };
     }
 
@@ -974,19 +966,18 @@ async function processarMensagemRecebida(item) {
             const jaUsadoConf = await buscarRegistoComprovativoUsado(refConfirmada);
 
             if (jaUsadoConf) {
-                const jidInjetar = jaUsadoConf.sender || participante;
-                const tagUsado = jaUsadoConf.usado_por || `@${extrairNumeroLimpo(jidInjetar)}`;
-                const dataUsado = jaUsadoConf.data_uso || 'N/A';
-                await enviarMensagemTexto(
-                    sender,
-                    `❌ ${usuarioTag} Comprovativo já utilizado!\n\n👤 Utilizado por: ${tagUsado}\n📅 Data: ${dataUsado}\n\nEste comprovativo não pode ser processado novamente.`,
-                    { mentions: [participante, jidInjetar].filter(Boolean) }
-                );
+                const textoAviso =
+                    `❌ ${usuarioTag} *Comprovativo já utilizado!*\n\n` +
+                    `👤 Utilizado por: ${jaUsadoConf.usado_por}\n` +
+                    `📅 Data: ${jaUsadoConf.data_uso}\n\n` +
+                    `Este comprovativo não pode ser processado novamente.`;
+
+                await enviarMensagemTexto(sender, textoAviso);
                 return;
             }
 
             const resTxExistente = await pool.query(
-                'SELECT * FROM transecoes_pendentes WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) LIMIT 1',
+                'SELECT * FROM transecoes_pendentes WHERE referencia = $1 LIMIT 1',
                 [refConfirmada]
             );
             const txExistente = resTxExistente.rows[0];
@@ -1375,16 +1366,13 @@ async function processarMensagemRecebida(item) {
         const jaUsado = await buscarRegistoComprovativoUsado(referencia);
 
         if (jaUsado) {
-            const jidInjetar = jaUsado.sender || participante;
-            const numFormatadoTag = extrairNumeroLimpo(jidInjetar);
-            const tagFormatada = jaUsado.usado_por || (numFormatadoTag ? `@${numFormatadoTag}` : usuarioTag);
-            const mentionsUsado = [participante, jidInjetar].filter(Boolean);
+            const textoAviso =
+                `❌ ${usuarioTag} *Comprovativo já utilizado!*\n\n` +
+                `👤 Utilizado por: ${jaUsado.usado_por}\n` +
+                `📅 Data: ${jaUsado.data_uso}\n\n` +
+                `Este comprovativo não pode ser processado novamente.`;
 
-            await enviarMensagemTexto(
-                sender,
-                `❌ ${usuarioTag} Comprovativo já utilizado!\n\n👤 Utilizado por: ${tagFormatada}\n📅 Data: ${jaUsado.data_uso || 'N/A'}\n\nEste comprovativo não pode ser processado novamente.`,
-                { mentions: mentionsUsado }
-            );
+            await enviarMensagemTexto(sender, textoAviso);
             return;
         }
 
