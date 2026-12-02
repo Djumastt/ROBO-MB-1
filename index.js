@@ -192,6 +192,7 @@ async function inicializarBancoDados() {
         CREATE TABLE IF NOT EXISTS vendas_clientes (
             id SERIAL PRIMARY KEY,
             cliente_id TEXT,
+            cliente_jid TEXT,
             telefone TEXT,
             pacote TEXT,
             megas_mb NUMERIC DEFAULT 0,
@@ -204,6 +205,7 @@ async function inicializarBancoDados() {
     `);
 
     await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS cliente_id TEXT;`);
+    await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS cliente_jid TEXT;`);
     await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS telefone TEXT;`);
     await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS pacote TEXT;`);
     await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS megas_mb NUMERIC DEFAULT 0;`);
@@ -316,14 +318,16 @@ function formatarMbLegivel(totalMb) {
 async function registarCompraCliente(clienteJid, telefone, pacote, referencia = 'N/A') {
     try {
         const idClienteLimpo = extrairNumeroLimpo(clienteJid) || String(clienteJid || 'desconhecido');
+        const jidNormalizado = clienteJid ? normalizarJidParticipante(clienteJid) || String(clienteJid) : null;
         const mbComprados = extrairMegasEmMb(pacote);
         const infoData = obterPartesDataMaputo();
 
         await pool.query(
-            `INSERT INTO vendas_clientes (cliente_id, telefone, pacote, megas_mb, data_dia, semana_chave, mes_chave, referencia)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            `INSERT INTO vendas_clientes (cliente_id, cliente_jid, telefone, pacote, megas_mb, data_dia, semana_chave, mes_chave, referencia)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
             [
                 idClienteLimpo,
+                jidNormalizado,
                 telefone || null,
                 pacote || 'N/A',
                 mbComprados,
@@ -340,7 +344,9 @@ async function registarCompraCliente(clienteJid, telefone, pacote, referencia = 
 
 async function buscarTopCompradores(filtroColuna, filtroValor) {
     const { rows } = await pool.query(
-        `SELECT cliente_id, COALESCE(SUM(megas_mb), 0)::numeric AS total_mb
+        `SELECT cliente_id,
+                MAX(cliente_jid) AS cliente_jid,
+                COALESCE(SUM(megas_mb), 0)::numeric AS total_mb
          FROM vendas_clientes
          WHERE ${filtroColuna} = $1
          GROUP BY cliente_id
@@ -349,6 +355,17 @@ async function buscarTopCompradores(filtroColuna, filtroValor) {
         [filtroValor]
     );
     return rows || [];
+}
+
+function extrairMencoesTop3(rowsTop3) {
+    const mencoes = [];
+    for (const r of rowsTop3 || []) {
+        const jid = r.cliente_jid || (r.cliente_id && /^\d+$/.test(String(r.cliente_id)) ? `${r.cliente_id}@s.whatsapp.net` : null);
+        if (jid && !mencoes.includes(jid)) {
+            mencoes.push(jid);
+        }
+    }
+    return mencoes;
 }
 
 async function buscarTotalMbDia(dataDia) {
@@ -365,13 +382,18 @@ function formatarListaTop3(rowsTop3, vazioTexto = 'Sem compras registadas.') {
     if (!rowsTop3 || rowsTop3.length === 0) return vazioTexto;
     const medalhas = ['🥇 1º', '🥈 2º', '🥉 3º'];
     return rowsTop3
-        .map((r, idx) => `${medalhas[idx] || `${idx + 1}º`} ID *${r.cliente_id}* — *${formatarMbLegivel(r.total_mb)}*`)
+        .map((r, idx) => {
+            const num = extrairNumeroLimpo(r.cliente_jid || r.cliente_id);
+            const rotuloCliente = num ? `@${num}` : `ID *${r.cliente_id}*`;
+            return `${medalhas[idx] || `${idx + 1}º`} ${rotuloCliente} — *${formatarMbLegivel(r.total_mb)}*`;
+        })
         .join('\n');
 }
 
 async function enviarRelatorioDiario2359(dataDia) {
     const totalMbDia = await buscarTotalMbDia(dataDia);
     const top3Dia = await buscarTopCompradores('data_dia', dataDia);
+    const mencoes = extrairMencoesTop3(top3Dia);
 
     const textoRelatorio =
         `📊 *RELATÓRIO DE COMPRAS DO DIA (${dataDia})*\n` +
@@ -380,7 +402,7 @@ async function enviarRelatorioDiario2359(dataDia) {
         `🏆 *MELHORES 3 COMPRADORES DO DIA:*\n` +
         `${formatarListaTop3(top3Dia, 'Nenhuma compra registada hoje.')}`;
 
-    await enviarMensagemTexto(GRUPO_PERMITIDO_ID, textoRelatorio);
+    await enviarMensagemTexto(GRUPO_PERMITIDO_ID, textoRelatorio, { mentions: mencoes });
 }
 
 function iniciarMonitorRelatorioDiario() {
@@ -1506,6 +1528,7 @@ async function processarMensagemRecebida(item) {
             const infoData = obterPartesDataMaputo();
             const totalHojeMb = await buscarTotalMbDia(infoData.dataDia);
             const top3Hoje = await buscarTopCompradores('data_dia', infoData.dataDia);
+            const mencoesVer = [...extrairMencoesTop3(top3Hoje)];
 
             let msgVer =
                 `📈 *RESUMO DE COMPRAS (${infoData.dataDia})*\n` +
@@ -1515,19 +1538,25 @@ async function processarMensagemRecebida(item) {
 
             if (infoData.isFimDoMes) {
                 const top3Mes = await buscarTopCompradores('mes_chave', infoData.mesChave);
+                for (const m of extrairMencoesTop3(top3Mes)) {
+                    if (!mencoesVer.includes(m)) mencoesVer.push(m);
+                }
                 msgVer += `🗓️ *FIM DO MÊS — TOP 3 COMPRADORES DO MÊS (${infoData.mesChave}):*\n` +
                           `${formatarListaTop3(top3Mes, 'Sem compras registadas no mês.')}`;
             } else if (infoData.isAposDuasSemanas) {
                 msgVer += `⏳ *Ranking Semanal:* Após duas semanas no mês, não conta ranking semanal intermédio (apenas no fim do mês).`;
             } else if (infoData.isFimDeSemana) {
                 const top3Semana = await buscarTopCompradores('semana_chave', infoData.semanaChave);
+                for (const m of extrairMencoesTop3(top3Semana)) {
+                    if (!mencoesVer.includes(m)) mencoesVer.push(m);
+                }
                 msgVer += `📅 *FIM DE SEMANA — TOP 3 COMPRADORES DA SEMANA (${infoData.semanaChave}):*\n` +
                           `${formatarListaTop3(top3Semana, 'Sem compras registadas na semana.')}`;
             } else {
                 msgVer += `📅 *Ranking Semanal:* Disponível no fim de semana (e no fim do mês para o ranking mensal).`;
             }
 
-            await enviarMensagemTexto(sender, msgVer, { quotedKey: key });
+            await enviarMensagemTexto(sender, msgVer, { mentions: mencoesVer, quotedKey: key });
             return;
         }
 
