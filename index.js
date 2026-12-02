@@ -946,6 +946,100 @@ async function processarMensagemRecebida(item) {
 
         const comandoInput = text.trim().toLowerCase();
 
+        if (comandoInput === '.fila') {
+            let nomeGrupo = 'NET BARATOS ON 24h';
+            try {
+                const metaGrupo = await obterMetadadosGrupo(sender);
+                nomeGrupo =
+                    metaGrupo?.subject ||
+                    metaGrupo?.data?.subject ||
+                    metaGrupo?.groupMetadata?.subject ||
+                    nomeGrupo;
+            } catch {
+                // mantém nome padrão caso não consiga ler metadados
+            }
+
+            const filasParaConsultar = ['fila_macrodroid'];
+            for (const tabFila of TABELAS_FILA.slice(1)) {
+                if (memoriaFilas[tabFila] === true) {
+                    filasParaConsultar.push(tabFila);
+                }
+            }
+
+            const itensFila = [];
+            for (const tabelaAtual of filasParaConsultar) {
+                try {
+                    const { rows } = await pool.query(
+                        `SELECT id, telefone, pacote, status, referencia, criado_em
+                         FROM ${tabelaAtual}
+                         WHERE status = 'pendente'
+                         ORDER BY id ASC`
+                    );
+                    for (const r of rows) {
+                        const telLimpo = String(r.telefone || '').replace(/\D/g, '');
+                        const telMascarado = telLimpo.length >= 6
+                            ? `${telLimpo.slice(0, 2)} *** ${telLimpo.slice(-3)}`
+                            : (r.telefone || 'N/A');
+
+                        itensFila.push({
+                            telefoneMascarado: telMascarado,
+                            pacote: r.pacote || 'N/A',
+                            status: r.status || 'pendente',
+                            criadoEm: r.criado_em ? new Date(r.criado_em).getTime() : Date.now()
+                        });
+                    }
+                } catch {
+                    // ignora tabela caso não exista
+                }
+            }
+
+            let totalAguardando = 0;
+            try {
+                const { rows: agRows } = await pool.query(
+                    `SELECT COUNT(*)::int AS total FROM memoria_aguardando WHERE status = 'aguardando_confirmacao'`
+                );
+                totalAguardando = agRows[0]?.total || 0;
+            } catch {
+                totalAguardando = 0;
+            }
+
+            const totalNaFila = itensFila.length;
+            const totalAEnviar = 0;
+            const dataHoraPainel = new Date().toLocaleString('pt-PT', {
+                timeZone: 'Africa/Maputo',
+                day: '2-digit',
+                month: '2-digit',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit'
+            }).replace(',', '');
+
+            let listaTexto = '';
+            if (totalNaFila === 0) {
+                listaTexto = `Nenhum pedido pendente no momento.`;
+            } else {
+                listaTexto = itensFila.map((it, idx) => {
+                    const segDecorridos = Math.max(0, Math.floor((Date.now() - it.criadoEm) / 1000));
+                    const minDec = Math.floor(segDecorridos / 60);
+                    const segRest = segDecorridos % 60;
+                    const tempoEspera = segDecorridos < 5 ? '-' : `${minDec}m ${segRest}s`;
+                    return `${idx + 1}. *${it.telefoneMascarado}* — *${it.pacote}* (megas · espera ${tempoEspera}) [NA FILA]`;
+                }).join('\n');
+            }
+
+            const msgFila =
+                `🖥️ *DJUMASTT TECHNOLOGIES*\n` +
+                `🏢 *EMPRESA DJUMASTT* · FILA DE ENVIOS AO VIVO\n` +
+                `🕒 ${dataHoraPainel} · *CABO DELGADO*\n` +
+                `👥 grupo: *${nomeGrupo}*\n\n` +
+                `📥 *NA FILA:* ${totalNaFila}  |  📤 *A ENVIAR:* ${totalAEnviar}  |  ⏳ *A AGUARDAR:* ${totalAguardando}\n\n` +
+                `${listaTexto}\n\n` +
+                `⚙️ PROCESSAMENTO AUTOMÁTICO 24/7 · MEGAS RÁPIDOS · SEM FILAS DE ESPERA`;
+
+            await enviarMensagemTexto(sender, msgFila, { quotedKey: key });
+            return;
+        }
+
         if (comandoInput.startsWith('.ativafila') || comandoInput.startsWith('.desativafila') || comandoInput.startsWith('.onfila')) {
             const matchNum = comandoInput.match(/\d+/);
             if (!matchNum) {
