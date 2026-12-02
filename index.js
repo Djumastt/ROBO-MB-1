@@ -228,6 +228,25 @@ function extrairNumeroLimpo(jidOrPhone) {
     return String(jidOrPhone).split('@')[0].split(':')[0].replace(/\D/g, '');
 }
 
+function normalizarJidParticipante(jidOrPhone) {
+    const limpo = extrairNumeroLimpo(jidOrPhone);
+    if (!limpo) return '';
+    const comPais = limpo.length === 9 && (limpo.startsWith('8') || limpo.startsWith('2')) ? `258${limpo}` : limpo;
+    return `${comPais}@s.whatsapp.net`;
+}
+
+function obterContextInfoMensagem(msgObj, item = null) {
+    return (
+        msgObj?.extendedTextMessage?.contextInfo ||
+        msgObj?.contextInfo ||
+        msgObj?.imageMessage?.contextInfo ||
+        msgObj?.videoMessage?.contextInfo ||
+        msgObj?.documentMessage?.contextInfo ||
+        item?.contextInfo ||
+        {}
+    );
+}
+
 async function enviarMensagemTexto(jid, texto, opcoes = {}) {
     const payload = {
         number: formatarNumeroParaEvo(jid),
@@ -257,10 +276,10 @@ async function apagarMensagem(messageKey) {
 }
 
 async function removerParticipanteGrupo(groupJid, participantJid) {
-    const numero = extrairNumeroLimpo(participantJid);
+    const jidAlvo = normalizarJidParticipante(participantJid);
     return await evoRequest(`/group/updateParticipant/${EVOLUTION_INSTANCE}?groupJid=${encodeURIComponent(groupJid)}`, 'POST', {
         action: 'remove',
-        participants: [`${numero}@s.whatsapp.net`]
+        participants: [jidAlvo]
     });
 }
 
@@ -521,6 +540,42 @@ async function inserirDinamicoAddTb(tabela, dadosObj) {
     await pool.query(sql, valores);
 }
 
+async function buscarRegistoComprovativoUsado(referencia) {
+    const resMem = await pool.query(
+        'SELECT * FROM memoria_aguardando WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) AND status = $2 ORDER BY id DESC LIMIT 1',
+        [referencia, 'usado']
+    );
+    if (resMem.rows[0]) return resMem.rows[0];
+
+    const resTx = await pool.query(
+        `SELECT * FROM transecoes_pendentes WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) AND status IN ('processado', 'em_uso') ORDER BY id DESC LIMIT 1`,
+        [referencia]
+    );
+    if (resTx.rows[0]) {
+        return {
+            sender: resTx.rows[0].sender || null,
+            usado_por: resTx.rows[0].usado_por || '@Cliente',
+            data_uso: resTx.rows[0].data_uso || 'N/A'
+        };
+    }
+
+    for (const tabelaFila of TABELAS_FILA) {
+        const resFila = await pool.query(
+            `SELECT * FROM ${tabelaFila} WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) LIMIT 1`,
+            [referencia]
+        );
+        if (resFila.rows[0]) {
+            return {
+                sender: resFila.rows[0].sender || null,
+                usado_por: resFila.rows[0].sender ? `@${extrairNumeroLimpo(resFila.rows[0].sender)}` : '@Cliente',
+                data_uso: resFila.rows[0].criado_em ? new Date(resFila.rows[0].criado_em).toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' }) : 'N/A'
+            };
+        }
+    }
+
+    return null;
+}
+
 async function processarMensagemRecebida(item) {
     const key = item?.key;
     const msgObj = item?.message;
@@ -535,6 +590,7 @@ async function processarMensagemRecebida(item) {
     const numeroParticipante = extrairNumeroLimpo(participante);
     const usuarioTag = `@${numeroParticipante}`;
     const text = extrairTextoMensagem(msgObj);
+    const contextInfoMsg = obterContextInfoMensagem(msgObj, item);
 
     const sendMention = async (mensagem, mentionsExtra = []) => {
         const mencoes = [participante, ...mentionsExtra].filter(Boolean);
@@ -745,12 +801,11 @@ async function processarMensagemRecebida(item) {
         const isAdmin = await verificarAdmin(sender, participante);
 
         if (!isAdmin) {
-            const contextInfo = msgObj.extendedTextMessage?.contextInfo || {};
-            const mentions = contextInfo.mentionedJid || [];
+            const mentions = contextInfoMsg.mentionedJid || [];
 
             const mencionaGrupo =
                 mentions.includes(sender) ||
-                contextInfo.isGroupJidMentioned === true ||
+                contextInfoMsg.isGroupJidMentioned === true ||
                 text.includes('Este grupo foi mencionado') ||
                 text.includes('@g.us');
 
@@ -866,9 +921,8 @@ async function processarMensagemRecebida(item) {
         const comandoInputOriginal = text.trim();
 
         if (comandoInputOriginal === '.confirmar' || comandoInputOriginal.startsWith('.confirmar ')) {
-            const contextInfo = msgObj.extendedTextMessage?.contextInfo;
-            const quotedMsg = contextInfo?.quotedMessage;
-            const clienteSender = contextInfo?.participant;
+            const quotedMsg = contextInfoMsg?.quotedMessage;
+            const clienteSender = contextInfoMsg?.participant;
 
             if (!quotedMsg) {
                 await sendMention(`⚠️ *Responda/cite a mensagem do comprovativo* usando o comando \`.confirmar\` para validar.`);
@@ -907,7 +961,14 @@ async function processarMensagemRecebida(item) {
             );
 
             if (resJaUsado.rows.length > 0) {
-                await sendMention(`❌ *Este comprovativo (${refConfirmada}) já foi processado anteriormente!*`);
+                const jidInjetar = resJaUsado.rows[0].sender || participante;
+                const tagUsado = resJaUsado.rows[0].usado_por || `@${extrairNumeroLimpo(jidInjetar)}`;
+                const dataUsado = resJaUsado.rows[0].data_uso || 'N/A';
+                await enviarMensagemTexto(
+                    sender,
+                    `❌ ${usuarioTag} *Comprovativo já utilizado!*\n\n👤 Utilizado por: ${tagUsado}\n📅 Data: ${dataUsado}\n\nEste comprovativo não pode ser processado novamente.`,
+                    { mentions: [participante, jidInjetar] }
+                );
                 return;
             }
 
@@ -967,7 +1028,7 @@ async function processarMensagemRecebida(item) {
                     grupo_id: sender
                 });
 
-                const msg = `✅ *Comprovativo Aprovado Manualmente pelo Admin!*\n\n💰 *Referência:* ${refConfirmada}\n📊 *Megas:* ${pacoteIdentificado.megas}\n📱 *Número:* ${numeroVodacom}`;
+                const msg = `✅ *Pedido Recebido!*\n\n💰 *Referência:* ${refConfirmada}\n📊 *Megas:* ${pacoteIdentificado.megas}\n📱 *Número:* ${numeroVodacom}\n\n_⏳Processando... Aguarde enquanto o Sistema executa a transferência_`;
                 await sendMention(msg, [clienteAlvo]);
                 return;
             }
@@ -988,12 +1049,20 @@ async function processarMensagemRecebida(item) {
         }
 
         if (comandoInput.startsWith('.ban')) {
-            let alvoBan = msgObj.extendedTextMessage?.contextInfo?.participant;
+            let alvoBan = contextInfoMsg?.participant;
 
             if (!alvoBan) {
-                const mentions = msgObj.extendedTextMessage?.contextInfo?.mentionedJid || [];
+                const mentions = contextInfoMsg?.mentionedJid || [];
                 if (mentions.length > 0) {
                     alvoBan = mentions[0];
+                }
+            }
+
+            if (!alvoBan) {
+                const partesBan = text.trim().split(/\s+/);
+                const numManual = partesBan.slice(1).join('').replace(/\D/g, '');
+                if (numManual.length >= 8) {
+                    alvoBan = numManual;
                 }
             }
 
@@ -1141,6 +1210,7 @@ async function processarMensagemRecebida(item) {
             }
 
             const pacoteIdentificado = await identificarEProcessarPacote(null, pacoteSolicitado);
+            const dataHoraAtual = new Date().toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' });
 
             if (transacaoReal) {
                 await pool.query(
@@ -1162,7 +1232,7 @@ async function processarMensagemRecebida(item) {
                     pacoteIdentificado.valor,
                     referenciaFinal,
                     usuarioTag,
-                    new Date().toISOString()
+                    dataHoraAtual
                 ]
             );
 
@@ -1187,8 +1257,14 @@ async function processarMensagemRecebida(item) {
                 grupo_id: sender
             });
 
-            const dataHoraAtual = new Date().toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' });
-            const msgSucessoComprar = `✅ *PEDIDO CRIADO COM SUCESSO!*\n\n💰 Referência: ${referenciaFinal}\n📊 Megas: ${pacoteIdentificado.megas}\n📱 Número: ${telefoneSolicitado}\n🕒 Data: ${dataHoraAtual}`;
+            const msgSucessoComprar =
+                `✅ *PEDIDO CRIADO COM SUCESSO!*\n\n` +
+                `💰 Referência: ${referenciaFinal}\n` +
+                `📊 Megas: ${pacoteIdentificado.megas}\n` +
+                `📱 Número: ${telefoneSolicitado}\n` +
+                `📍 Grupo: Vendas de Megas\n\n` +
+                `🔄 Pedido registrado e aguardando processamento.\n` +
+                `🕒 ${dataHoraAtual}`;
 
             await sendMention(msgSucessoComprar);
             return;
@@ -1200,7 +1276,7 @@ async function processarMensagemRecebida(item) {
     // Bloqueio de imagem e áudio para não-admins no grupo
     const isImage = !!(
         msgObj.imageMessage ||
-        msgObj.extendedTextMessage?.contextInfo?.quotedMessage?.imageMessage ||
+        contextInfoMsg?.quotedMessage?.imageMessage ||
         (msgObj.documentMessage?.mimetype && msgObj.documentMessage.mimetype.startsWith('image/'))
     );
 
@@ -1278,21 +1354,18 @@ async function processarMensagemRecebida(item) {
             }
         }
 
-        const resJaUsado = await pool.query(
-            'SELECT * FROM memoria_aguardando WHERE referencia = $1 LIMIT 1',
-            [referencia]
-        );
-        const jaUsado = resJaUsado.rows[0];
+        const jaUsado = await buscarRegistoComprovativoUsado(referencia);
 
         if (jaUsado) {
             const jidInjetar = jaUsado.sender || participante;
             const numFormatadoTag = extrairNumeroLimpo(jidInjetar);
-            const tagFormatada = `@${numFormatadoTag}`;
+            const tagFormatada = jaUsado.usado_por || (numFormatadoTag ? `@${numFormatadoTag}` : usuarioTag);
+            const mentionsUsado = [participante, jidInjetar].filter(Boolean);
 
             await enviarMensagemTexto(
                 sender,
-                `❌ ${usuarioTag} Comprovativo já utilizado!\n\n👤 Utilizado por: ${tagFormatada}\n📅 Data: ${jaUsado.data_uso || 'N/A'}`,
-                { mentions: [participante, jidInjetar] }
+                `❌ ${usuarioTag} *Comprovativo já utilizado!*\n\n👤 Utilizado por: ${tagFormatada}\n📅 Data: ${jaUsado.data_uso || 'N/A'}\n\nEste comprovativo não pode ser processado novamente.`,
+                { mentions: mentionsUsado }
             );
             return;
         }
@@ -1309,6 +1382,7 @@ async function processarMensagemRecebida(item) {
         }
 
         if (numeroVodacom) {
+            const dataUsoAtual = new Date().toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' });
             await pool.query(
                 `INSERT INTO memoria_aguardando (sender, valor, referencia, status, usado_por, data_uso)
                  VALUES ($1, $2, $3, 'usado', $4, $5)`,
@@ -1317,7 +1391,7 @@ async function processarMensagemRecebida(item) {
                     transacaoReal.valor,
                     referencia,
                     usuarioTag,
-                    new Date().toISOString()
+                    dataUsoAtual
                 ]
             );
 
@@ -1349,7 +1423,7 @@ async function processarMensagemRecebida(item) {
                 grupo_id: sender
             });
 
-            const msg = `✅ *Pedido Recebido!*\n\n💰 *Referência:* ${referencia}\n📊 *Megas:* ${pacoteIdentificado.megas}\n📱 *Número:* ${numeroVodacom}`;
+            const msg = `✅ *Pedido Recebido!*\n\n💰 *Referência:* ${referencia}\n📊 *Megas:* ${pacoteIdentificado.megas}\n📱 *Número:* ${numeroVodacom}\n\n_⏳Processando... Aguarde enquanto o Sistema executa a transferência_`;
             await sendMention(msg);
             return;
         }
@@ -1397,11 +1471,12 @@ async function processarMensagemRecebida(item) {
             return;
         }
 
+        const dataUsoAtual = new Date().toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' });
         await pool.query(
             `UPDATE memoria_aguardando
              SET status = 'usado', usado_por = $1, data_uso = $2
              WHERE id = $3`,
-            [usuarioTag, new Date().toISOString(), mem.id]
+            [usuarioTag, dataUsoAtual, mem.id]
         );
 
         await pool.query(
@@ -1432,7 +1507,7 @@ async function processarMensagemRecebida(item) {
             grupo_id: sender
         });
 
-        const msg = `✅ *Pedido Recebido!*\n\n💰 *Referência:* ${mem.referencia}\n📊 *Megas:* ${pacoteIdentificado.megas}\n📱 *Número:* ${numeroLimpoText}`;
+        const msg = `✅ *Pedido Recebido!*\n\n💰 *Referência:* ${mem.referencia}\n📊 *Megas:* ${pacoteIdentificado.megas}\n📱 *Número:* ${numeroLimpoText}\n\n_⏳Processando... Aguarde enquanto o Sistema executa a transferência_`;
         await sendMention(msg);
         return;
     }
@@ -1545,9 +1620,10 @@ function iniciarMonitorMacrodroid() {
                     `💰 *Referência:* ${refTransacao}\n` +
                     `📱 *Número:* ${telTransacao}\n` +
                     `📦 *Pacote:* ${pacTransacao}\n` +
-                    `📲 *Dispositivo:* ${nomeDispositivoFinal}\n` +
+                    `🕒 *Data/Hora:* ${dataHoraAtual}\n` +
                     `👤 *Cliente:* ${clienteTag}\n` +
-                    `🕒 *Data:* ${dataHoraAtual}`;
+                    `📲 *Finalizado:* ${nomeDispositivoFinal}\n\n` +
+                    `_Transferencia Processada Automáticamente Pelo Sistema_`;
 
                 const mentionsList = clienteSender ? [clienteSender] : [];
 
