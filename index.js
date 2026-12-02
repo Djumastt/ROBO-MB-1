@@ -1440,6 +1440,11 @@ async function processarMensagemRecebida(item) {
         const transacaoReal = resTransacao.rows[0];
 
         if (!transacaoReal) {
+            await pool.query(`ALTER TABLE memoria_aguardando ADD COLUMN IF NOT EXISTS telefone TEXT;`);
+            await pool.query(`ALTER TABLE memoria_aguardando ADD COLUMN IF NOT EXISTS pacote TEXT;`);
+            await pool.query(`ALTER TABLE memoria_aguardando ADD COLUMN IF NOT EXISTS grupo_id TEXT;`);
+            await pool.query(`ALTER TABLE memoria_aguardando ADD COLUMN IF NOT EXISTS enviado_em BIGINT;`);
+
             const jaEmEspera = await buscarRegistoAguardandoConfirmacao(referencia);
 
             if (jaEmEspera) {
@@ -1479,11 +1484,6 @@ async function processarMensagemRecebida(item) {
                 ]
             );
 
-            await sendMention(
-                `❌ *COMPROVATIVO INVÁLIDO OU NÃO ENCONTRADO!*\n\n` +
-                `Verifique se a referência está correcta ou se o pagamento já foi validado.`
-            );
-
             const valorTexto = valorExtraido || pacotePrevisto.valor || 0;
             const msgAguardando =
                 `⏳ *AGUARDANDO MENSAGEM DE CONFIRMAÇÃO*\n\n` +
@@ -1493,9 +1493,14 @@ async function processarMensagemRecebida(item) {
                 `💳 Valor: ${valorTexto}MT\n\n` +
                 `📨 A mensagem de confirmação ainda não foi recebida no sistema.\n` +
                 `🔄 Verificação automática ativa - você será notificado quando confirmado!\n` +
-                `⏰ ${dataHoraRegisto}`;
+                `⏰ ${dataHoraRegisto}\n\n` +
+                `${usuarioTag}`;
 
-            await enviarMensagemTexto(sender, msgAguardando);
+            try {
+                await enviarMensagemTexto(sender, msgAguardando, { mentions: [participante] });
+            } catch {
+                await enviarMensagemTexto(sender, msgAguardando);
+            }
             return;
         }
 
