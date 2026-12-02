@@ -229,7 +229,10 @@ function extrairNumeroLimpo(jidOrPhone) {
 }
 
 function normalizarJidParticipante(jidOrPhone) {
-    const limpo = extrairNumeroLimpo(jidOrPhone);
+    if (!jidOrPhone) return '';
+    const str = String(jidOrPhone).trim();
+    if (str.endsWith('@lid')) return str;
+    const limpo = extrairNumeroLimpo(str);
     if (!limpo) return '';
     const comPais = limpo.length === 9 && (limpo.startsWith('8') || limpo.startsWith('2')) ? `258${limpo}` : limpo;
     return `${comPais}@s.whatsapp.net`;
@@ -276,11 +279,24 @@ async function apagarMensagem(messageKey) {
 }
 
 async function removerParticipanteGrupo(groupJid, participantJid) {
-    const jidAlvo = normalizarJidParticipante(participantJid);
-    return await evoRequest(`/group/updateParticipant/${EVOLUTION_INSTANCE}?groupJid=${encodeURIComponent(groupJid)}`, 'POST', {
-        action: 'remove',
-        participants: [jidAlvo]
-    });
+    const candidatos = [...new Set([
+        formatarNumeroParaEvo(participantJid),
+        normalizarJidParticipante(participantJid),
+        extrairNumeroLimpo(participantJid) ? `${extrairNumeroLimpo(participantJid)}@s.whatsapp.net` : ''
+    ].filter(Boolean))];
+
+    let ultimoErro = null;
+    for (const alvo of candidatos) {
+        try {
+            return await evoRequest(`/group/updateParticipant/${EVOLUTION_INSTANCE}?groupJid=${encodeURIComponent(groupJid)}`, 'POST', {
+                action: 'remove',
+                participants: [alvo]
+            });
+        } catch (err) {
+            ultimoErro = err;
+        }
+    }
+    throw ultimoErro || new Error('Falha ao remover participante do grupo.');
 }
 
 async function alterarConfigGrupo(groupJid, setting) {
@@ -508,7 +524,7 @@ async function verificarAdmin(groupJid, userJid) {
 
         const encontrado = lista.find(p => {
             const pId = p.id || p.jid || p.phoneNumber || "";
-            return extrairNumeroLimpo(pId) === alvoNumero;
+            return pId === userJid || (alvoNumero && extrairNumeroLimpo(pId) === alvoNumero);
         });
 
         if (!encontrado) return false;
@@ -541,27 +557,47 @@ async function inserirDinamicoAddTb(tabela, dadosObj) {
 }
 
 async function buscarRegistoComprovativoUsado(referencia) {
+    if (!referencia || referencia === 'N/A') return null;
+
     const resMem = await pool.query(
-        'SELECT * FROM memoria_aguardando WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) AND status = $2 ORDER BY id DESC LIMIT 1',
-        [referencia, 'usado']
+        'SELECT * FROM memoria_aguardando WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) ORDER BY id DESC LIMIT 1',
+        [referencia]
     );
-    if (resMem.rows[0]) return resMem.rows[0];
+    if (resMem.rows[0]) {
+        return {
+            sender: resMem.rows[0].sender || null,
+            usado_por: resMem.rows[0].usado_por || (resMem.rows[0].sender ? `@${extrairNumeroLimpo(resMem.rows[0].sender)}` : '@Cliente'),
+            data_uso: resMem.rows[0].data_uso || new Date().toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' })
+        };
+    }
 
     const resTx = await pool.query(
-        `SELECT * FROM transecoes_pendentes WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) AND status IN ('processado', 'em_uso') ORDER BY id DESC LIMIT 1`,
+        `SELECT * FROM transecoes_pendentes WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) AND status <> 'pendente' ORDER BY id DESC LIMIT 1`,
         [referencia]
     );
     if (resTx.rows[0]) {
         return {
-            sender: resTx.rows[0].sender || null,
-            usado_por: resTx.rows[0].usado_por || '@Cliente',
-            data_uso: resTx.rows[0].data_uso || 'N/A'
+            sender: null,
+            usado_por: '@Cliente',
+            data_uso: resTx.rows[0].criado_em ? new Date(resTx.rows[0].criado_em).toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' }) : 'N/A'
+        };
+    }
+
+    const resHist = await pool.query(
+        `SELECT * FROM historico_concluidos WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) ORDER BY id DESC LIMIT 1`,
+        [referencia]
+    );
+    if (resHist.rows[0]) {
+        return {
+            sender: resHist.rows[0].sender || null,
+            usado_por: resHist.rows[0].sender ? `@${extrairNumeroLimpo(resHist.rows[0].sender)}` : '@Cliente',
+            data_uso: 'N/A'
         };
     }
 
     for (const tabelaFila of TABELAS_FILA) {
         const resFila = await pool.query(
-            `SELECT * FROM ${tabelaFila} WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) LIMIT 1`,
+            `SELECT * FROM ${tabelaFila} WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) ORDER BY id DESC LIMIT 1`,
             [referencia]
         );
         if (resFila.rows[0]) {
@@ -955,19 +991,16 @@ async function processarMensagemRecebida(item) {
                 }
             }
 
-            const resJaUsado = await pool.query(
-                'SELECT * FROM memoria_aguardando WHERE referencia = $1 LIMIT 1',
-                [refConfirmada]
-            );
+            const jaUsadoConf = await buscarRegistoComprovativoUsado(refConfirmada);
 
-            if (resJaUsado.rows.length > 0) {
-                const jidInjetar = resJaUsado.rows[0].sender || participante;
-                const tagUsado = resJaUsado.rows[0].usado_por || `@${extrairNumeroLimpo(jidInjetar)}`;
-                const dataUsado = resJaUsado.rows[0].data_uso || 'N/A';
+            if (jaUsadoConf) {
+                const jidInjetar = jaUsadoConf.sender || participante;
+                const tagUsado = jaUsadoConf.usado_por || `@${extrairNumeroLimpo(jidInjetar)}`;
+                const dataUsado = jaUsadoConf.data_uso || 'N/A';
                 await enviarMensagemTexto(
                     sender,
-                    `❌ ${usuarioTag} *Comprovativo já utilizado!*\n\n👤 Utilizado por: ${tagUsado}\n📅 Data: ${dataUsado}\n\nEste comprovativo não pode ser processado novamente.`,
-                    { mentions: [participante, jidInjetar] }
+                    `❌ ${usuarioTag} Comprovativo já utilizado!\n\n👤 Utilizado por: ${tagUsado}\n📅 Data: ${dataUsado}\n\nEste comprovativo não pode ser processado novamente.`,
+                    { mentions: [participante, jidInjetar].filter(Boolean) }
                 );
                 return;
             }
@@ -993,6 +1026,7 @@ async function processarMensagemRecebida(item) {
             const clienteAlvo = clienteSender || participante;
 
             if (numeroVodacom) {
+                const dataUsoAgora = new Date().toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' });
                 await pool.query(
                     `INSERT INTO memoria_aguardando (sender, valor, referencia, status, usado_por, data_uso)
                      VALUES ($1, $2, $3, 'usado', $4, $5)`,
@@ -1001,7 +1035,7 @@ async function processarMensagemRecebida(item) {
                         valorConfirmado,
                         refConfirmada,
                         `@${extrairNumeroLimpo(clienteAlvo)}`,
-                        new Date().toISOString()
+                        dataUsoAgora
                     ]
                 );
 
@@ -1078,8 +1112,13 @@ async function processarMensagemRecebida(item) {
                     `🔨 O membro @${extrairNumeroLimpo(alvoBan)} foi banido(a) do grupo por ordem de um administrador.`,
                     { mentions: [alvoBan] }
                 );
-            } catch {
-                await enviarMensagemTexto(sender, `❌ Erro ao tentar banir o membro. Verifique se o bot possui privilégios de administrador.`, { quotedKey: key });
+            } catch (errBan) {
+                console.log("Erro ao banir participante:", errBan);
+                await enviarMensagemTexto(
+                    sender,
+                    `❌ Erro ao tentar banir o membro. Verifique se o bot possui privilégios de administrador.\n(${errBan?.message || 'Erro Evolution API'})`,
+                    { quotedKey: key }
+                );
             }
             return;
         }
@@ -1364,14 +1403,14 @@ async function processarMensagemRecebida(item) {
 
             await enviarMensagemTexto(
                 sender,
-                `❌ ${usuarioTag} *Comprovativo já utilizado!*\n\n👤 Utilizado por: ${tagFormatada}\n📅 Data: ${jaUsado.data_uso || 'N/A'}\n\nEste comprovativo não pode ser processado novamente.`,
+                `❌ ${usuarioTag} Comprovativo já utilizado!\n\n👤 Utilizado por: ${tagFormatada}\n📅 Data: ${jaUsado.data_uso || 'N/A'}\n\nEste comprovativo não pode ser processado novamente.`,
                 { mentions: mentionsUsado }
             );
             return;
         }
 
         const resTransacao = await pool.query(
-            `SELECT * FROM transecoes_pendentes WHERE referencia = $1 AND status = 'pendente' LIMIT 1`,
+            `SELECT * FROM transecoes_pendentes WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1)) AND status = 'pendente' LIMIT 1`,
             [referencia]
         );
         const transacaoReal = resTransacao.rows[0];
