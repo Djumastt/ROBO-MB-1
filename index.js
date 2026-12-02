@@ -1,4 +1,5 @@
 const http = require('http');
+const zlib = require('zlib');
 const { Pool } = require('pg');
 
 // ==========================================
@@ -317,6 +318,271 @@ async function enviarMensagemTexto(jid, texto, opcoes = {}) {
     }
 
     return await evoRequest(`/message/sendText/${EVOLUTION_INSTANCE}`, 'POST', payload);
+}
+
+async function enviarImagemSemLegenda(jid, base64Png, opcoes = {}) {
+    const payload = {
+        number: formatarNumeroParaEvo(jid),
+        mediatype: 'image',
+        mimetype: 'image/png',
+        fileName: 'fila.png',
+        media: base64Png
+    };
+
+    if (opcoes.quotedKey) {
+        payload.quoted = {
+            key: opcoes.quotedKey
+        };
+    }
+
+    return await evoRequest(`/message/sendMedia/${EVOLUTION_INSTANCE}`, 'POST', payload);
+}
+
+// ==========================================
+// GERADOR DE IMAGEM PNG DO PAINEL DE FILA
+// ==========================================
+const FONT_5X7 = {
+    '0': ['01110', '10001', '10011', '10101', '11001', '10001', '01110'],
+    '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
+    '2': ['01110', '10001', '00001', '00110', '01000', '10000', '11111'],
+    '3': ['11110', '00001', '00001', '01110', '00001', '00001', '11110'],
+    '4': ['00010', '00110', '01010', '10010', '11111', '00010', '00010'],
+    '5': ['11111', '10000', '11110', '00001', '00001', '10001', '01110'],
+    '6': ['01110', '10000', '11110', '10001', '10001', '10001', '01110'],
+    '7': ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
+    '8': ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
+    '9': ['01110', '10001', '10001', '01111', '00001', '00001', '01110'],
+    'A': ['01110', '10001', '10001', '11111', '10001', '10001', '10001'],
+    'B': ['11110', '10001', '10001', '11110', '10001', '10001', '11110'],
+    'C': ['01110', '10001', '10000', '10000', '10000', '10001', '01110'],
+    'D': ['11100', '10010', '10001', '10001', '10001', '10010', '11100'],
+    'E': ['11111', '10000', '10000', '11110', '10000', '10000', '11111'],
+    'F': ['11111', '10000', '10000', '11110', '10000', '10000', '10000'],
+    'G': ['01110', '10001', '10000', '10111', '10001', '10001', '01111'],
+    'H': ['10001', '10001', '10001', '11111', '10001', '10001', '10001'],
+    'I': ['01110', '00100', '00100', '00100', '00100', '00100', '01110'],
+    'J': ['00111', '00010', '00010', '00010', '10010', '10010', '01100'],
+    'K': ['10001', '10010', '10100', '11000', '10100', '10010', '10001'],
+    'L': ['10000', '10000', '10000', '10000', '10000', '10000', '11111'],
+    'M': ['10001', '11011', '10101', '10101', '10001', '10001', '10001'],
+    'N': ['10001', '11001', '10101', '10011', '10001', '10001', '10001'],
+    'O': ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
+    'P': ['11110', '10001', '10001', '11110', '10000', '10000', '10000'],
+    'Q': ['01110', '10001', '10001', '10001', '10101', '10010', '01101'],
+    'R': ['11110', '10001', '10001', '11110', '10100', '10010', '10001'],
+    'S': ['01111', '10000', '10000', '01110', '00001', '00001', '11110'],
+    'T': ['11111', '00100', '00100', '00100', '00100', '00100', '00100'],
+    'U': ['10001', '10001', '10001', '10001', '10001', '10001', '01110'],
+    'V': ['10001', '10001', '10001', '10001', '10001', '01010', '00100'],
+    'W': ['10001', '10001', '10001', '10101', '10101', '11011', '10001'],
+    'X': ['10001', '10001', '01010', '00100', '01010', '10001', '10001'],
+    'Y': ['10001', '10001', '01010', '00100', '00100', '00100', '00100'],
+    'Z': ['11111', '00001', '00010', '00100', '01000', '10000', '11111'],
+    ':': ['00000', '00100', '00100', '00000', '00100', '00100', '00000'],
+    '/': ['00001', '00010', '00100', '01000', '10000', '00000', '00000'],
+    '-': ['00000', '00000', '00000', '11111', '00000', '00000', '00000'],
+    '.': ['00000', '00000', '00000', '00000', '00000', '00100', '00100'],
+    ',': ['00000', '00000', '00000', '00000', '00100', '00100', '01000'],
+    '*': ['00000', '10101', '01110', '11111', '01110', '10101', '00000'],
+    '(': ['00010', '00100', '01000', '01000', '01000', '00100', '00010'],
+    ')': ['01000', '00100', '00010', '00010', '00010', '00100', '01000'],
+    '[': ['01110', '01000', '01000', '01000', '01000', '01000', '01110'],
+    ']': ['01110', '00010', '00010', '00010', '00010', '00010', '01110'],
+    ' ': ['00000', '00000', '00000', '00000', '00000', '00000', '00000']
+};
+
+function normalizarAsciiPainel(str) {
+    return String(str || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase();
+}
+
+function criarCanvasPixel(width, height, bgColor = [8, 12, 10]) {
+    const buf = Buffer.alloc(width * height * 4);
+    for (let i = 0; i < width * height; i++) {
+        buf[i * 4] = bgColor[0];
+        buf[i * 4 + 1] = bgColor[1];
+        buf[i * 4 + 2] = bgColor[2];
+        buf[i * 4 + 3] = 255;
+    }
+
+    function fillRect(x, y, w, h, color) {
+        const x0 = Math.max(0, Math.floor(x));
+        const y0 = Math.max(0, Math.floor(y));
+        const x1 = Math.min(width, Math.floor(x + w));
+        const y1 = Math.min(height, Math.floor(y + h));
+        for (let py = y0; py < y1; py++) {
+            for (let px = x0; px < x1; px++) {
+                const idx = (py * width + px) * 4;
+                buf[idx] = color[0];
+                buf[idx + 1] = color[1];
+                buf[idx + 2] = color[2];
+                buf[idx + 3] = 255;
+            }
+        }
+    }
+
+    function strokeRect(x, y, w, h, thickness, color) {
+        fillRect(x, y, w, thickness, color);
+        fillRect(x, y + h - thickness, w, thickness, color);
+        fillRect(x, y, thickness, h, color);
+        fillRect(x + w - thickness, y, thickness, h, color);
+    }
+
+    function drawText(text, x, y, scale, color) {
+        const clean = normalizarAsciiPainel(text);
+        let cursorX = x;
+        for (let i = 0; i < clean.length; i++) {
+            const ch = clean[i];
+            const glyph = FONT_5X7[ch] || FONT_5X7[' '];
+            for (let r = 0; r < 7; r++) {
+                const rowBits = glyph[r];
+                for (let c = 0; c < 5; c++) {
+                    if (rowBits[c] === '1') {
+                        fillRect(cursorX + c * scale, y + r * scale, scale, scale, color);
+                    }
+                }
+            }
+            cursorX += 6 * scale;
+        }
+    }
+
+    function drawCenteredText(text, centerX, y, scale, color) {
+        const clean = normalizarAsciiPainel(text);
+        const totalW = clean.length * 6 * scale - scale;
+        drawText(clean, Math.floor(centerX - totalW / 2), y, scale, color);
+    }
+
+    return { width, height, buf, fillRect, strokeRect, drawText, drawCenteredText };
+}
+
+function crc32Buffer(buf) {
+    let crc = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) {
+        crc ^= buf[i];
+        for (let k = 0; k < 8; k++) {
+            crc = (crc & 1) ? (0xedb88320 ^ (crc >>> 1)) : (crc >>> 1);
+        }
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+}
+
+function criarChunkPng(tipo, dados) {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(dados.length, 0);
+    const tipoBuf = Buffer.from(tipo, 'ascii');
+    const crcInput = Buffer.concat([tipoBuf, dados]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32Buffer(crcInput), 0);
+    return Buffer.concat([len, tipoBuf, dados, crc]);
+}
+
+function codificarPng(canvas) {
+    const { width, height, buf } = canvas;
+    const raw = Buffer.alloc((width * 4 + 1) * height);
+
+    for (let y = 0; y < height; y++) {
+        const rowStart = y * (width * 4 + 1);
+        raw[rowStart] = 0;
+        buf.copy(raw, rowStart + 1, y * width * 4, (y + 1) * width * 4);
+    }
+
+    const compressed = zlib.deflateSync(raw, { level: 6 });
+
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+
+    const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    return Buffer.concat([
+        signature,
+        criarChunkPng('IHDR', ihdr),
+        criarChunkPng('IDAT', compressed),
+        criarChunkPng('IEND', Buffer.alloc(0))
+    ]);
+}
+
+function gerarImagemPainelFilaBase64(dadosPainel) {
+    const width = 900;
+    const maxLinhasVisiveis = Math.min(dadosPainel.itens.length, 10);
+    const alturaLista = maxLinhasVisiveis > 0 ? maxLinhasVisiveis * 78 + 20 : 86;
+    const height = 390 + alturaLista;
+
+    const c = criarCanvasPixel(width, height, [10, 14, 12]);
+
+    // Faixa superior com tom verde/escuro semelhante ao painel
+    c.fillRect(0, 0, width, 200, [14, 42, 24]);
+    c.fillRect(0, 120, width, 80, [10, 14, 12]);
+
+    // Cabeçalho DJUMASTT TECHNOLOGIES
+    c.drawText('DJUMASTT', 40, 28, 5, [52, 211, 153]);
+    c.drawText('TECHNOLOGIES', 310, 28, 5, [245, 245, 245]);
+
+    c.drawText(`EMPRESA DJUMASTT . FILA DE ENVIOS AO VIVO`, 40, 78, 2, [209, 213, 219]);
+    c.drawText(`${dadosPainel.dataHora} . CABO DELGADO`, 40, 106, 2, [156, 163, 175]);
+    c.drawText(`GRUPO: ${dadosPainel.nomeGrupo}`, 40, 134, 2, [229, 231, 235]);
+
+    // 3 Cartões de resumo
+    const cardW = 260;
+    const cardH = 128;
+    const gap = 30;
+    const startX = 40;
+    const cardY = 175;
+
+    // Cartão 1: NA FILA
+    c.fillRect(startX, cardY, cardW, cardH, [18, 20, 19]);
+    c.strokeRect(startX, cardY, cardW, cardH, 2, [55, 65, 60]);
+    c.drawCenteredText(String(dadosPainel.totalNaFila), startX + cardW / 2, cardY + 22, 6, [255, 255, 255]);
+    c.drawCenteredText('NA FILA', startX + cardW / 2, cardY + 86, 2, [156, 163, 175]);
+
+    // Cartão 2: A ENVIAR
+    const c2X = startX + cardW + gap;
+    c.fillRect(c2X, cardY, cardW, cardH, [14, 34, 22]);
+    c.strokeRect(c2X, cardY, cardW, cardH, 2, [34, 197, 94]);
+    c.drawCenteredText(String(dadosPainel.totalAEnviar), c2X + cardW / 2, cardY + 22, 6, [34, 197, 94]);
+    c.drawCenteredText('A ENVIAR', c2X + cardW / 2, cardY + 86, 2, [134, 239, 172]);
+
+    // Cartão 3: A AGUARDAR
+    const c3X = c2X + cardW + gap;
+    c.fillRect(c3X, cardY, cardW, cardH, [36, 25, 10]);
+    c.strokeRect(c3X, cardY, cardW, cardH, 2, [245, 158, 11]);
+    c.drawCenteredText(String(dadosPainel.totalAguardando), c3X + cardW / 2, cardY + 22, 6, [245, 158, 11]);
+    c.drawCenteredText('A AGUARDAR', c3X + cardW / 2, cardY + 86, 2, [252, 211, 77]);
+
+    // Lista de itens
+    const listaY = cardY + cardH + 26;
+    if (maxLinhasVisiveis === 0) {
+        c.fillRect(40, listaY, width - 80, 64, [20, 22, 21]);
+        c.drawText('Nenhum pedido pendente no momento.', 64, listaY + 24, 2, [209, 213, 219]);
+    } else {
+        for (let i = 0; i < maxLinhasVisiveis; i++) {
+            const item = dadosPainel.itens[i];
+            const rowY = listaY + i * 76;
+            c.fillRect(40, rowY, width - 80, 64, [20, 22, 21]);
+            c.fillRect(40, rowY, 6, 64, [245, 158, 11]);
+
+            c.drawText(String(i + 1), 62, rowY + 22, 3, [209, 213, 219]);
+            c.drawText(item.telefoneMascarado, 115, rowY + 12, 3, [255, 255, 255]);
+            c.drawText(`MEGAS . ESPERA ${item.tempoEspera}`, 115, rowY + 40, 2, [156, 163, 175]);
+            c.drawText(String(item.pacote), 620, rowY + 14, 3, [251, 191, 36]);
+            c.drawText('NA FILA', 680, rowY + 42, 2, [156, 163, 175]);
+        }
+    }
+
+    // Rodapé
+    const rodapeY = height - 42;
+    c.fillRect(40, rodapeY - 12, width - 80, 2, [38, 42, 40]);
+    c.drawText('PROCESSAMENTO AUTOMATICO 24/7', 40, rodapeY, 2, [229, 231, 235]);
+    c.drawText('MEGAS RAPIDOS . SEM FILAS DE ESPERA', 450, rodapeY, 2, [248, 113, 113]);
+
+    const pngBuffer = codificarPng(c);
+    return pngBuffer.toString('base64');
 }
 
 async function apagarMensagem(messageKey) {
@@ -981,11 +1247,16 @@ async function processarMensagemRecebida(item) {
                             ? `${telLimpo.slice(0, 2)} *** ${telLimpo.slice(-3)}`
                             : (r.telefone || 'N/A');
 
+                        const criadoMs = r.criado_em ? new Date(r.criado_em).getTime() : Date.now();
+                        const segDecorridos = Math.max(0, Math.floor((Date.now() - criadoMs) / 1000));
+                        const minDec = Math.floor(segDecorridos / 60);
+                        const segRest = segDecorridos % 60;
+                        const tempoEspera = segDecorridos < 5 ? '-' : `${minDec}M ${segRest}S`;
+
                         itensFila.push({
                             telefoneMascarado: telMascarado,
                             pacote: r.pacote || 'N/A',
-                            status: r.status || 'pendente',
-                            criadoEm: r.criado_em ? new Date(r.criado_em).getTime() : Date.now()
+                            tempoEspera
                         });
                     }
                 } catch {
@@ -1003,8 +1274,6 @@ async function processarMensagemRecebida(item) {
                 totalAguardando = 0;
             }
 
-            const totalNaFila = itensFila.length;
-            const totalAEnviar = 0;
             const dataHoraPainel = new Date().toLocaleString('pt-PT', {
                 timeZone: 'Africa/Maputo',
                 day: '2-digit',
@@ -1014,29 +1283,16 @@ async function processarMensagemRecebida(item) {
                 minute: '2-digit'
             }).replace(',', '');
 
-            let listaTexto = '';
-            if (totalNaFila === 0) {
-                listaTexto = `Nenhum pedido pendente no momento.`;
-            } else {
-                listaTexto = itensFila.map((it, idx) => {
-                    const segDecorridos = Math.max(0, Math.floor((Date.now() - it.criadoEm) / 1000));
-                    const minDec = Math.floor(segDecorridos / 60);
-                    const segRest = segDecorridos % 60;
-                    const tempoEspera = segDecorridos < 5 ? '-' : `${minDec}m ${segRest}s`;
-                    return `${idx + 1}. *${it.telefoneMascarado}* — *${it.pacote}* (megas · espera ${tempoEspera}) [NA FILA]`;
-                }).join('\n');
-            }
+            const base64Png = gerarImagemPainelFilaBase64({
+                dataHora: dataHoraPainel,
+                nomeGrupo,
+                totalNaFila: itensFila.length,
+                totalAEnviar: 0,
+                totalAguardando,
+                itens: itensFila
+            });
 
-            const msgFila =
-                `🖥️ *DJUMASTT TECHNOLOGIES*\n` +
-                `🏢 *EMPRESA DJUMASTT* · FILA DE ENVIOS AO VIVO\n` +
-                `🕒 ${dataHoraPainel} · *CABO DELGADO*\n` +
-                `👥 grupo: *${nomeGrupo}*\n\n` +
-                `📥 *NA FILA:* ${totalNaFila}  |  📤 *A ENVIAR:* ${totalAEnviar}  |  ⏳ *A AGUARDAR:* ${totalAguardando}\n\n` +
-                `${listaTexto}\n\n` +
-                `⚙️ PROCESSAMENTO AUTOMÁTICO 24/7 · MEGAS RÁPIDOS · SEM FILAS DE ESPERA`;
-
-            await enviarMensagemTexto(sender, msgFila, { quotedKey: key });
+            await enviarImagemSemLegenda(sender, base64Png, { quotedKey: key });
             return;
         }
 
