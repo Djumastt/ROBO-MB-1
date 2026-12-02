@@ -43,8 +43,8 @@ const EVOLUTION_API_KEY =
     '';
 const PORT = process.env.PORT || 3000;
 
-// ID do Grupo Permitido (fallback de segurança)
-const GRUPO_PERMITIDO_ID = "120363431552165371@g.us";
+// ID do Grupo Permitido
+const GRUPO_PERMITIDO_ID = "120363411305953520@g.us";
 
 const sessoesAdmin = {};
 const sessoesTb = {};
@@ -2861,3 +2861,4 @@ async function startBot() {
 }
 
 startBot();
+
