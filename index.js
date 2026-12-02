@@ -134,10 +134,21 @@ async function inicializarBancoDados() {
 
     await pool.query(`
         CREATE TABLE IF NOT EXISTS comandos_customizados (
-            comando TEXT PRIMARY KEY,
-            resposta TEXT
+            comando TEXT NOT NULL,
+            grupo_id TEXT NOT NULL DEFAULT '${GRUPO_PERMITIDO_ID}',
+            resposta TEXT,
+            PRIMARY KEY (comando, grupo_id)
         );
     `);
+    await pool.query(`ALTER TABLE comandos_customizados ADD COLUMN IF NOT EXISTS grupo_id TEXT DEFAULT '${GRUPO_PERMITIDO_ID}';`);
+    await pool.query(`UPDATE comandos_customizados SET grupo_id = '${GRUPO_PERMITIDO_ID}' WHERE grupo_id IS NULL OR grupo_id = '';`);
+    await pool.query(`ALTER TABLE comandos_customizados ALTER COLUMN grupo_id SET NOT NULL;`);
+    try {
+        await pool.query(`ALTER TABLE comandos_customizados DROP CONSTRAINT IF EXISTS comandos_customizados_pkey;`);
+        await pool.query(`ALTER TABLE comandos_customizados ADD PRIMARY KEY (comando, grupo_id);`);
+    } catch {
+        // já possui chave primária composta
+    }
 
     await pool.query(`
         CREATE TABLE IF NOT EXISTS transecoes_pendentes (
@@ -286,7 +297,7 @@ function obterPartesDataMaputo(dateObj = new Date()) {
 }
 
 function extrairMegasEmMb(pacoteTexto) {
-    if (!pacoteTexto) return 0;
+    if (!pacoteTexto || String(pacoteTexto).trim().toUpperCase() === 'N/A') return 0;
     const str = String(pacoteTexto).replace(',', '.').trim();
 
     const matchGb = str.match(/(\d+(?:\.\d+)?)\s*GB/i);
@@ -314,6 +325,17 @@ function formatarMbLegivel(totalMb) {
         return `${gb}GB (${mbNum}MB)`;
     }
     return `${mbNum}MB`;
+}
+
+function montarAvisoValorForaTabela(valorPago) {
+    const valorFmt = valorPago && Number(valorPago) > 0 ? `${valorPago}MT` : 'informado';
+    return (
+        `⚠️ *VALOR FORA DA TABELA*\n\n` +
+        `• *Valor pago:* ${valorFmt}\n` +
+        `• *MB:* N/A\n` +
+        `• *Motivo:* O valor que efectuaste não consta na nossa tabela de preços.\n\n` +
+        `📞 *Assistência:* Contacte o ADM oficial do grupo pelo *+258 85 867 4827*.`
+    );
 }
 
 function resolverParticipanteReal(item, key, contextInfoMsg) {
@@ -1097,23 +1119,36 @@ async function buscarPacoteNaTabela(nomeTabela, valorPagamento, pacoteInput) {
 async function identificarEProcessarPacote(valorPagamento, pacoteInput) {
     let dadosEncontrados = null;
     let tipoOferta = 'normal';
+    let encontradoNaTabela = false;
 
     dadosEncontrados = await buscarPacoteNaTabela('diamantes', valorPagamento, pacoteInput);
-    if (dadosEncontrados) tipoOferta = 'diamante';
+    if (dadosEncontrados) {
+        tipoOferta = 'diamante';
+        encontradoNaTabela = true;
+    }
 
     if (!dadosEncontrados) {
         dadosEncontrados = await buscarPacoteNaTabela('mensais', valorPagamento, pacoteInput);
-        if (dadosEncontrados) tipoOferta = 'mensal';
+        if (dadosEncontrados) {
+            tipoOferta = 'mensal';
+            encontradoNaTabela = true;
+        }
     }
 
     if (!dadosEncontrados) {
         dadosEncontrados = await buscarPacoteNaTabela('semanais', valorPagamento, pacoteInput);
-        if (dadosEncontrados) tipoOferta = 'semanal';
+        if (dadosEncontrados) {
+            tipoOferta = 'semanal';
+            encontradoNaTabela = true;
+        }
     }
 
     if (!dadosEncontrados) {
         dadosEncontrados = await buscarPacoteNaTabela('tabela_precos', valorPagamento, pacoteInput);
-        if (dadosEncontrados) tipoOferta = 'normal';
+        if (dadosEncontrados) {
+            tipoOferta = 'normal';
+            encontradoNaTabela = true;
+        }
     }
 
     const nomePacoteFinal = dadosEncontrados?.megas || pacoteInput || 'N/A';
@@ -1129,7 +1164,8 @@ async function identificarEProcessarPacote(valorPagamento, pacoteInput) {
     return {
         megas: nomePacoteFinal,
         valor: valorFinal,
-        tipo: tipoOferta
+        tipo: tipoOferta,
+        encontradoNaTabela
     };
 }
 
@@ -1347,10 +1383,12 @@ async function processarMensagemRecebida(item) {
     // Sessão .addcmd / .addfm
     if (sessoesAdmin[participante]) {
         const sessao = sessoesAdmin[participante];
+        const grupoSessao = sessao.grupoId || sender;
 
         if (text.trim() === '.addfm') {
             let relatorio = `📊 **RELATÓRIO DA SESSÃO (.addfm)**\n\n`;
             relatorio += `👤 **Admin:** ${usuarioTag}\n`;
+            relatorio += `🏷️ **Grupo ID:** \`${grupoSessao}\`\n`;
             relatorio += `🕒 **Total de alterações:** ${sessao.acoesRealizadas.length}\n\n`;
 
             if (sessao.acoesRealizadas.length === 0) {
@@ -1365,7 +1403,7 @@ async function processarMensagemRecebida(item) {
                 });
             }
 
-            await enviarMensagemTexto(sender, relatorio, { mentions: [participante], quotedKey: key });
+            await enviarMensagemTexto(grupoSessao, relatorio, { mentions: [participante], quotedKey: key });
             delete sessoesAdmin[participante];
             return;
         }
@@ -1373,14 +1411,14 @@ async function processarMensagemRecebida(item) {
         if (sessao.step === 'escolher_acao') {
             if (text === '1') {
                 sessao.step = 'aguardando_comando_add';
-                await enviarMensagemTexto(sender, '✏️ Digite o nome do comando que deseja **adicionar** (exemplo: `.pix` ou `regras`):', { quotedKey: key });
+                await enviarMensagemTexto(grupoSessao, '✏️ Digite o nome do comando que deseja **adicionar** (exemplo: `.pix` ou `regras`):', { quotedKey: key });
                 return;
             } else if (text === '2') {
                 sessao.step = 'aguardando_comando_del';
-                await enviarMensagemTexto(sender, '🗑️ Digite o nome do comando que deseja **excluir** (exemplo: `.pix` ou `Era 205`):', { quotedKey: key });
+                await enviarMensagemTexto(grupoSessao, '🗑️ Digite o nome do comando que deseja **excluir** (exemplo: `.pix` ou `Era 205`):', { quotedKey: key });
                 return;
             } else {
-                await enviarMensagemTexto(sender, '⚠️ Opção inválida. Responda apenas com **1** (Adicionar), **2** (Excluir) ou **.addfm** para sair.', { quotedKey: key });
+                await enviarMensagemTexto(grupoSessao, '⚠️ Opção inválida. Responda apenas com **1** (Adicionar), **2** (Excluir) ou **.addfm** para sair.', { quotedKey: key });
                 return;
             }
         }
@@ -1388,7 +1426,7 @@ async function processarMensagemRecebida(item) {
         if (sessao.step === 'aguardando_comando_add') {
             sessao.comandoTemp = text.toLowerCase().trim();
             sessao.step = 'aguardando_resposta_add';
-            await enviarMensagemTexto(sender, `📝 Agora digite a **resposta** que o comando \`${sessao.comandoTemp}\` deve enviar:`);
+            await enviarMensagemTexto(grupoSessao, `📝 Agora digite a **resposta** que o comando \`${sessao.comandoTemp}\` deve enviar:`);
             return;
         }
 
@@ -1397,10 +1435,10 @@ async function processarMensagemRecebida(item) {
             const resposta = text;
 
             await pool.query(
-                `INSERT INTO comandos_customizados (comando, resposta)
-                 VALUES ($1, $2)
-                 ON CONFLICT (comando) DO UPDATE SET resposta = EXCLUDED.resposta`,
-                [comando, resposta]
+                `INSERT INTO comandos_customizados (comando, grupo_id, resposta)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (comando, grupo_id) DO UPDATE SET resposta = EXCLUDED.resposta`,
+                [comando, grupoSessao, resposta]
             );
 
             sessao.acoesRealizadas.push({ tipo: 'adicao', comando, resposta });
@@ -1408,8 +1446,8 @@ async function processarMensagemRecebida(item) {
             sessao.step = 'escolher_acao';
 
             await enviarMensagemTexto(
-                sender,
-                `✅ Comando \`${comando}\` adicionado com sucesso!\n\nDeseja realizar mais alguma ação?\n1️⃣ Adicionar outro comando\n2️⃣ Excluir um comando\n\n*(Ou digite \`.addfm\` para encerrar)*`,
+                grupoSessao,
+                `✅ Comando \`${comando}\` adicionado com sucesso para o grupo \`${grupoSessao}\`!\n\nDeseja realizar mais alguma ação?\n1️⃣ Adicionar outro comando\n2️⃣ Excluir um comando\n\n*(Ou digite \`.addfm\` para encerrar)*`,
                 { quotedKey: key }
             );
             return;
@@ -1418,14 +1456,17 @@ async function processarMensagemRecebida(item) {
         if (sessao.step === 'aguardando_comando_del') {
             const comandoDel = text.toLowerCase().trim();
 
-            await pool.query('DELETE FROM comandos_customizados WHERE comando = $1', [comandoDel]);
+            await pool.query(
+                'DELETE FROM comandos_customizados WHERE comando = $1 AND grupo_id = $2',
+                [comandoDel, grupoSessao]
+            );
 
             sessao.acoesRealizadas.push({ tipo: 'exclusao', comando: comandoDel });
             sessao.step = 'escolher_acao';
 
             await enviarMensagemTexto(
-                sender,
-                `🗑️ Comando \`${comandoDel}\` excluído com sucesso!\n\nDeseja realizar mais alguma ação?\n1️⃣ Adicionar outro comando\n2️⃣ Excluir outro comando\n\n*(Ou digite \`.addfm\` para encerrar)*`,
+                grupoSessao,
+                `🗑️ Comando \`${comandoDel}\` excluído com sucesso deste grupo!\n\nDeseja realizar mais alguma ação?\n1️⃣ Adicionar outro comando\n2️⃣ Excluir outro comando\n\n*(Ou digite \`.addfm\` para encerrar)*`,
                 { quotedKey: key }
             );
             return;
@@ -1931,6 +1972,15 @@ async function processarMensagemRecebida(item) {
                 const pacoteIdentificado = await identificarEProcessarPacote(valorConfirmado, null);
                 await registarCompraCliente(clienteAlvo, numeroVodacom, pacoteIdentificado.megas, refConfirmada, sender);
 
+                if (!pacoteIdentificado.encontradoNaTabela) {
+                    await enviarMensagemTexto(
+                        sender,
+                        `${montarAvisoValorForaTabela(valorConfirmado)}\n\n@${extrairNumeroLimpo(clienteAlvo)}`,
+                        { mentions: [clienteAlvo] }
+                    );
+                    return;
+                }
+
                 if (pacoteIdentificado.tipo !== 'normal') {
                     let tituloMsg = "📦 *PACOTE PROCESSADO*";
                     if (pacoteIdentificado.tipo === 'diamante') tituloMsg = "💎 *PACOTE DIAMANTE PROCESSADO*";
@@ -2040,6 +2090,7 @@ async function processarMensagemRecebida(item) {
         if (comandoInput === '.addcmd') {
             sessoesAdmin[participante] = {
                 step: 'escolher_acao',
+                grupoId: sender,
                 acoesRealizadas: []
             };
 
@@ -2058,8 +2109,10 @@ async function processarMensagemRecebida(item) {
                 return;
             }
 
+            const grupoSessao = sessao.grupoId || sender;
             let relatorio = `📊 **RELATÓRIO DA SESSÃO (.addfm)**\n\n`;
             relatorio += `👤 **Admin:** ${usuarioTag}\n`;
+            relatorio += `🏷️ **Grupo ID:** \`${grupoSessao}\`\n`;
             relatorio += `🕒 **Total de alterações:** ${sessao.acoesRealizadas.length}\n\n`;
 
             if (sessao.acoesRealizadas.length === 0) {
@@ -2074,7 +2127,7 @@ async function processarMensagemRecebida(item) {
                 });
             }
 
-            await enviarMensagemTexto(sender, relatorio, { mentions: [participante], quotedKey: key });
+            await enviarMensagemTexto(grupoSessao, relatorio, { mentions: [participante], quotedKey: key });
             delete sessoesAdmin[participante];
             return;
         }
@@ -2164,6 +2217,12 @@ async function processarMensagemRecebida(item) {
                     dataHoraAtual
                 ]
             );
+
+            if (!pacoteIdentificado.encontradoNaTabela) {
+                await registarCompraCliente(participante, telefoneSolicitado, 'N/A', referenciaFinal, sender);
+                await sendMention(montarAvisoValorForaTabela(pacoteIdentificado.valor));
+                return;
+            }
 
             if (pacoteIdentificado.tipo !== 'normal') {
                 await registarCompraCliente(participante, telefoneSolicitado, pacoteIdentificado.megas, referenciaFinal, sender);
@@ -2373,6 +2432,12 @@ async function processarMensagemRecebida(item) {
 
             const pacoteIdentificado = await identificarEProcessarPacote(transacaoReal.valor, null);
 
+            if (!pacoteIdentificado.encontradoNaTabela) {
+                await registarCompraCliente(participante, numeroVodacom, 'N/A', referencia, sender);
+                await sendMention(montarAvisoValorForaTabela(transacaoReal.valor));
+                return;
+            }
+
             if (pacoteIdentificado.tipo !== 'normal') {
                 await registarCompraCliente(participante, numeroVodacom, pacoteIdentificado.megas, referencia, sender);
 
@@ -2459,6 +2524,12 @@ async function processarMensagemRecebida(item) {
 
         const pacoteIdentificado = await identificarEProcessarPacote(mem.valor, null);
 
+        if (!pacoteIdentificado.encontradoNaTabela) {
+            await registarCompraCliente(participante, numeroLimpoText, 'N/A', mem.referencia, sender);
+            await sendMention(montarAvisoValorForaTabela(mem.valor));
+            return;
+        }
+
         if (pacoteIdentificado.tipo !== 'normal') {
             await registarCompraCliente(participante, numeroLimpoText, pacoteIdentificado.megas, mem.referencia, sender);
 
@@ -2487,12 +2558,15 @@ async function processarMensagemRecebida(item) {
         return;
     }
 
-    // Comandos por palavra-chave e comandos customizados
+    // Comandos por palavra-chave e comandos customizados (por grupo_id)
     const cmd = text.toLowerCase().trim();
 
     const palavrasTabela = ['tabela', 'preço', 'precos', 'preco', 'valores', 'valor', 'quanto custa', 'pacotes'];
     if (palavrasTabela.some(p => cmd.includes(p))) {
-        const resTabela = await pool.query(`SELECT resposta FROM comandos_customizados WHERE comando = 'tabela' LIMIT 1`);
+        const resTabela = await pool.query(
+            `SELECT resposta FROM comandos_customizados WHERE comando = 'tabela' AND grupo_id = $1 LIMIT 1`,
+            [sender]
+        );
         if (resTabela.rows[0]?.resposta) {
             await sendMention(resTabela.rows[0].resposta);
             return;
@@ -2501,7 +2575,10 @@ async function processarMensagemRecebida(item) {
 
     const palavrasPagamento = ['pagamento', 'pagar', 'como pagar', 'm-pesa', 'mpesa', 'e-mola', 'emola', 'conta'];
     if (palavrasPagamento.some(p => cmd.includes(p))) {
-        const resPagamento = await pool.query(`SELECT resposta FROM comandos_customizados WHERE comando = 'pagamento' LIMIT 1`);
+        const resPagamento = await pool.query(
+            `SELECT resposta FROM comandos_customizados WHERE comando = 'pagamento' AND grupo_id = $1 LIMIT 1`,
+            [sender]
+        );
         if (resPagamento.rows[0]?.resposta) {
             await sendMention(resPagamento.rows[0].resposta);
             return;
@@ -2510,14 +2587,20 @@ async function processarMensagemRecebida(item) {
 
     const palavrasComo = ['como', 'como comprar', 'como fazer para adquirir', 'adquirir', 'passos'];
     if (palavrasComo.some(p => cmd.includes(p))) {
-        const resComo = await pool.query(`SELECT resposta FROM comandos_customizados WHERE comando = 'como' LIMIT 1`);
+        const resComo = await pool.query(
+            `SELECT resposta FROM comandos_customizados WHERE comando = 'como' AND grupo_id = $1 LIMIT 1`,
+            [sender]
+        );
         if (resComo.rows[0]?.resposta) {
             await sendMention(resComo.rows[0].resposta);
             return;
         }
     }
 
-    const resGeral = await pool.query(`SELECT resposta FROM comandos_customizados WHERE comando = $1 LIMIT 1`, [cmd]);
+    const resGeral = await pool.query(
+        `SELECT resposta FROM comandos_customizados WHERE comando = $1 AND grupo_id = $2 LIMIT 1`,
+        [cmd, sender]
+    );
     if (resGeral.rows[0]?.resposta) {
         await sendMention(resGeral.rows[0].resposta);
         return;
@@ -2579,6 +2662,20 @@ function iniciarMonitorConfirmacoesPendentes() {
                 );
 
                 const telFinal = itemAg.telefone || 'N/A';
+                if (!pacoteInfo.encontradoNaTabela) {
+                    if (telFinal !== 'N/A' && /^\d{9}$/.test(telFinal)) {
+                        await registarCompraCliente(clienteJid, telFinal, 'N/A', itemAg.referencia, grupoDestino);
+                    }
+                    const avisoForaTabela = `${montarAvisoValorForaTabela(valorTx || valorAg)}\n\n${clienteTag}`;
+                    const mencoesFora = clienteJid ? [clienteJid] : [];
+                    try {
+                        await enviarMensagemTexto(grupoDestino, avisoForaTabela, { mentions: mencoesFora });
+                    } catch {
+                        await enviarMensagemTexto(grupoDestino, avisoForaTabela);
+                    }
+                    continue;
+                }
+
                 if (telFinal !== 'N/A' && /^\d{9}$/.test(telFinal)) {
                     await inserirNaFilaAtiva({
                         telefone: telFinal,
@@ -2764,4 +2861,3 @@ async function startBot() {
 }
 
 startBot();
-
