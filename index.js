@@ -191,6 +191,7 @@ async function inicializarBancoDados() {
     await pool.query(`
         CREATE TABLE IF NOT EXISTS vendas_clientes (
             id SERIAL PRIMARY KEY,
+            grupo_id TEXT,
             cliente_id TEXT,
             cliente_jid TEXT,
             telefone TEXT,
@@ -204,6 +205,7 @@ async function inicializarBancoDados() {
         );
     `);
 
+    await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS grupo_id TEXT;`);
     await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS cliente_id TEXT;`);
     await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS cliente_jid TEXT;`);
     await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS telefone TEXT;`);
@@ -215,7 +217,6 @@ async function inicializarBancoDados() {
     await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS referencia TEXT;`);
     await pool.query(`ALTER TABLE vendas_clientes ADD COLUMN IF NOT EXISTS criado_em TIMESTAMP DEFAULT NOW();`);
 
-    // Garante o registo inicial da fila mãe em config_filas
     await pool.query(`
         INSERT INTO config_filas (nome_tabela, ativa)
         VALUES ('fila_macrodroid', TRUE)
@@ -226,7 +227,7 @@ async function inicializarBancoDados() {
 }
 
 // ==========================================
-// DATAS, SEMANAS, MESES E CONVERSÃO DE MB
+// DATAS, SEMANAS, MESES, GRUPOS E MENÇÕES
 // ==========================================
 function obterPartesDataMaputo(dateObj = new Date()) {
     const parts = new Intl.DateTimeFormat('en-GB', {
@@ -254,7 +255,7 @@ function obterPartesDataMaputo(dateObj = new Date()) {
     const segundo = parseInt(map.second, 10);
 
     const utcDate = new Date(Date.UTC(ano, mes - 1, dia));
-    const diaSemana = utcDate.getUTCDay(); // 0 = Dom, 1 = Seg ... 6 = Sab
+    const diaSemana = utcDate.getUTCDay();
     const ultimoDiaMes = new Date(Date.UTC(ano, mes, 0)).getUTCDate();
 
     const dataDia = `${String(ano).padStart(4, '0')}-${String(mes).padStart(2, '0')}-${String(dia).padStart(2, '0')}`;
@@ -315,19 +316,62 @@ function formatarMbLegivel(totalMb) {
     return `${mbNum}MB`;
 }
 
-async function registarCompraCliente(clienteJid, telefone, pacote, referencia = 'N/A') {
+function resolverParticipanteReal(item, key, contextInfoMsg) {
+    const candidatos = [
+        key?.participantPn,
+        item?.participantPn,
+        key?.senderPn,
+        item?.senderPn,
+        contextInfoMsg?.participantPn,
+        key?.participant,
+        item?.participant,
+        key?.remoteJid
+    ].filter(Boolean);
+
+    const jidTelefone = candidatos.find(c => String(c).includes('@s.whatsapp.net'));
+    if (jidTelefone) return String(jidTelefone).trim();
+
+    const jidLid = candidatos.find(c => String(c).includes('@lid'));
+    if (jidLid) return String(jidLid).trim();
+
+    return String(candidatos[0] || key?.remoteJid || '');
+}
+
+function montarJidMencaoValido(jidOrId) {
+    if (!jidOrId) return null;
+    const raw = String(jidOrId).trim();
+    if (raw.endsWith('@lid')) return raw;
+    if (raw.includes('@s.whatsapp.net')) {
+        const num = extrairNumeroLimpo(raw);
+        if (!num) return null;
+        const comPais = num.length === 9 && (num.startsWith('8') || num.startsWith('2')) ? `258${num}` : num;
+        return `${comPais}@s.whatsapp.net`;
+    }
+    const limpo = extrairNumeroLimpo(raw);
+    if (!limpo) return null;
+    if (limpo.length <= 15) {
+        const comPais = limpo.length === 9 && (limpo.startsWith('8') || limpo.startsWith('2')) ? `258${limpo}` : limpo;
+        return `${comPais}@s.whatsapp.net`;
+    }
+    return `${limpo}@lid`;
+}
+
+async function registarCompraCliente(clienteJid, telefone, pacote, referencia = 'N/A', grupoId = GRUPO_PERMITIDO_ID) {
     try {
-        const idClienteLimpo = extrairNumeroLimpo(clienteJid) || String(clienteJid || 'desconhecido');
-        const jidNormalizado = clienteJid ? normalizarJidParticipante(clienteJid) || String(clienteJid) : null;
+        const grupoFinal = grupoId || GRUPO_PERMITIDO_ID;
+        const jidMencao = montarJidMencaoValido(clienteJid) || (clienteJid ? String(clienteJid).trim() : null);
+        const numeroLimpo = extrairNumeroLimpo(jidMencao || clienteJid);
+        const idClienteLimpo = numeroLimpo || String(clienteJid || 'desconhecido');
         const mbComprados = extrairMegasEmMb(pacote);
         const infoData = obterPartesDataMaputo();
 
         await pool.query(
-            `INSERT INTO vendas_clientes (cliente_id, cliente_jid, telefone, pacote, megas_mb, data_dia, semana_chave, mes_chave, referencia)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+            `INSERT INTO vendas_clientes (grupo_id, cliente_id, cliente_jid, telefone, pacote, megas_mb, data_dia, semana_chave, mes_chave, referencia)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
             [
+                grupoFinal,
                 idClienteLimpo,
-                jidNormalizado,
+                jidMencao,
                 telefone || null,
                 pacote || 'N/A',
                 mbComprados,
@@ -342,17 +386,18 @@ async function registarCompraCliente(clienteJid, telefone, pacote, referencia = 
     }
 }
 
-async function buscarTopCompradores(filtroColuna, filtroValor) {
+async function buscarTopCompradores(grupoId, filtroColuna, filtroValor) {
     const { rows } = await pool.query(
         `SELECT cliente_id,
                 MAX(cliente_jid) AS cliente_jid,
                 COALESCE(SUM(megas_mb), 0)::numeric AS total_mb
          FROM vendas_clientes
-         WHERE ${filtroColuna} = $1
+         WHERE COALESCE(grupo_id, $1) = $1
+           AND ${filtroColuna} = $2
          GROUP BY cliente_id
          ORDER BY total_mb DESC, cliente_id ASC
          LIMIT 3`,
-        [filtroValor]
+        [grupoId, filtroValor]
     );
     return rows || [];
 }
@@ -360,7 +405,7 @@ async function buscarTopCompradores(filtroColuna, filtroValor) {
 function extrairMencoesTop3(rowsTop3) {
     const mencoes = [];
     for (const r of rowsTop3 || []) {
-        const jid = r.cliente_jid || (r.cliente_id && /^\d+$/.test(String(r.cliente_id)) ? `${r.cliente_id}@s.whatsapp.net` : null);
+        const jid = montarJidMencaoValido(r.cliente_jid || r.cliente_id);
         if (jid && !mencoes.includes(jid)) {
             mencoes.push(jid);
         }
@@ -368,12 +413,13 @@ function extrairMencoesTop3(rowsTop3) {
     return mencoes;
 }
 
-async function buscarTotalMbDia(dataDia) {
+async function buscarTotalMbDia(grupoId, dataDia) {
     const { rows } = await pool.query(
         `SELECT COALESCE(SUM(megas_mb), 0)::numeric AS total_mb
          FROM vendas_clientes
-         WHERE data_dia = $1`,
-        [dataDia]
+         WHERE COALESCE(grupo_id, $1) = $1
+           AND data_dia = $2`,
+        [grupoId, dataDia]
     );
     return Number(rows[0]?.total_mb || 0);
 }
@@ -391,18 +437,31 @@ function formatarListaTop3(rowsTop3, vazioTexto = 'Sem compras registadas.') {
 }
 
 async function enviarRelatorioDiario2359(dataDia) {
-    const totalMbDia = await buscarTotalMbDia(dataDia);
-    const top3Dia = await buscarTopCompradores('data_dia', dataDia);
-    const mencoes = extrairMencoesTop3(top3Dia);
+    const { rows: gruposRows } = await pool.query(
+        `SELECT DISTINCT COALESCE(grupo_id, $1) AS grupo_id
+         FROM vendas_clientes
+         WHERE data_dia = $2`,
+        [GRUPO_PERMITIDO_ID, dataDia]
+    );
 
-    const textoRelatorio =
-        `📊 *RELATÓRIO DE COMPRAS DO DIA (${dataDia})*\n` +
-        `🕒 *Fecho das 23:59:59*\n\n` +
-        `📦 *Total Comprado no Dia:* *${formatarMbLegivel(totalMbDia)}*\n\n` +
-        `🏆 *MELHORES 3 COMPRADORES DO DIA:*\n` +
-        `${formatarListaTop3(top3Dia, 'Nenhuma compra registada hoje.')}`;
+    const gruposAlvo = gruposRows.length > 0
+        ? gruposRows.map(g => g.grupo_id).filter(Boolean)
+        : [GRUPO_PERMITIDO_ID];
 
-    await enviarMensagemTexto(GRUPO_PERMITIDO_ID, textoRelatorio, { mentions: mencoes });
+    for (const grupoId of gruposAlvo) {
+        const totalMbDia = await buscarTotalMbDia(grupoId, dataDia);
+        const top3Dia = await buscarTopCompradores(grupoId, 'data_dia', dataDia);
+        const mencoes = extrairMencoesTop3(top3Dia);
+
+        const textoRelatorio =
+            `📊 *RELATÓRIO DE COMPRAS DO DIA (${dataDia})*\n` +
+            `🕒 *Fecho das 23:59:59*\n\n` +
+            `📦 *Total Comprado no Dia:* *${formatarMbLegivel(totalMbDia)}*\n\n` +
+            `🏆 *MELHORES 3 COMPRADORES DO DIA:*\n` +
+            `${formatarListaTop3(top3Dia, 'Nenhuma compra registada hoje.')}`;
+
+        await enviarMensagemTexto(grupoId, textoRelatorio, { mentions: mencoes });
+    }
 }
 
 function iniciarMonitorRelatorioDiario() {
@@ -533,7 +592,11 @@ async function enviarMensagemTexto(jid, texto, opcoes = {}) {
     };
 
     if (opcoes.mentions && opcoes.mentions.length > 0) {
-        payload.mentioned = opcoes.mentions.map(m => formatarNumeroParaEvo(m));
+        const mencoesFormatadas = opcoes.mentions
+            .map(m => montarJidMencaoValido(m) || formatarNumeroParaEvo(m))
+            .filter(Boolean);
+        payload.mentioned = mencoesFormatadas;
+        payload.mentionedJid = mencoesFormatadas;
     }
 
     if (opcoes.quotedKey) {
@@ -955,7 +1018,8 @@ async function inserirNaFilaAtiva(dadosPedido) {
             dadosPedido.sender,
             dadosPedido.telefone,
             dadosPedido.pacote,
-            dadosPedido.referencia
+            dadosPedido.referencia,
+            dadosPedido.grupo_id
         );
         console.log(`Pedido direcionado com sucesso para a tabela: ${tabelaDestino}`);
     } catch (error) {
@@ -1248,7 +1312,8 @@ async function processarMensagemRecebida(item) {
     if (!key || !msgObj) return;
 
     const sender = key.remoteJid;
-    const participante = key.participant || sender;
+    const contextInfoMsg = obterContextInfoMensagem(msgObj, item);
+    const participante = resolverParticipanteReal(item, key, contextInfoMsg);
     const isGroup = sender.endsWith('@g.us');
 
     if (key.fromMe) return;
@@ -1256,7 +1321,6 @@ async function processarMensagemRecebida(item) {
     const numeroParticipante = extrairNumeroLimpo(participante);
     const usuarioTag = `@${numeroParticipante}`;
     const text = extrairTextoMensagem(msgObj);
-    const contextInfoMsg = obterContextInfoMensagem(msgObj, item);
 
     const sendMention = async (mensagem, mentionsExtra = []) => {
         const mencoes = [participante, ...mentionsExtra].filter(Boolean);
@@ -1526,8 +1590,8 @@ async function processarMensagemRecebida(item) {
 
         if (comandoInput === '.ver') {
             const infoData = obterPartesDataMaputo();
-            const totalHojeMb = await buscarTotalMbDia(infoData.dataDia);
-            const top3Hoje = await buscarTopCompradores('data_dia', infoData.dataDia);
+            const totalHojeMb = await buscarTotalMbDia(sender, infoData.dataDia);
+            const top3Hoje = await buscarTopCompradores(sender, 'data_dia', infoData.dataDia);
             const mencoesVer = [...extrairMencoesTop3(top3Hoje)];
 
             let msgVer =
@@ -1537,7 +1601,7 @@ async function processarMensagemRecebida(item) {
                 `${formatarListaTop3(top3Hoje, 'Sem compras hoje.')}\n\n`;
 
             if (infoData.isFimDoMes) {
-                const top3Mes = await buscarTopCompradores('mes_chave', infoData.mesChave);
+                const top3Mes = await buscarTopCompradores(sender, 'mes_chave', infoData.mesChave);
                 for (const m of extrairMencoesTop3(top3Mes)) {
                     if (!mencoesVer.includes(m)) mencoesVer.push(m);
                 }
@@ -1546,7 +1610,7 @@ async function processarMensagemRecebida(item) {
             } else if (infoData.isAposDuasSemanas) {
                 msgVer += `⏳ *Ranking Semanal:* Após duas semanas no mês, não conta ranking semanal intermédio (apenas no fim do mês).`;
             } else if (infoData.isFimDeSemana) {
-                const top3Semana = await buscarTopCompradores('semana_chave', infoData.semanaChave);
+                const top3Semana = await buscarTopCompradores(sender, 'semana_chave', infoData.semanaChave);
                 for (const m of extrairMencoesTop3(top3Semana)) {
                     if (!mencoesVer.includes(m)) mencoesVer.push(m);
                 }
@@ -1791,7 +1855,7 @@ async function processarMensagemRecebida(item) {
 
         if (comandoInputOriginal === '.confirmar' || comandoInputOriginal.startsWith('.confirmar ')) {
             const quotedMsg = contextInfoMsg?.quotedMessage;
-            const clienteSender = contextInfoMsg?.participant;
+            const clienteSender = contextInfoMsg?.participantPn || contextInfoMsg?.participant;
 
             if (!quotedMsg) {
                 await sendMention(`⚠️ *Responda/cite a mensagem do comprovativo* usando o comando \`.confirmar\` para validar.`);
@@ -1865,7 +1929,7 @@ async function processarMensagemRecebida(item) {
                 );
 
                 const pacoteIdentificado = await identificarEProcessarPacote(valorConfirmado, null);
-                await registarCompraCliente(clienteAlvo, numeroVodacom, pacoteIdentificado.megas, refConfirmada);
+                await registarCompraCliente(clienteAlvo, numeroVodacom, pacoteIdentificado.megas, refConfirmada, sender);
 
                 if (pacoteIdentificado.tipo !== 'normal') {
                     let tituloMsg = "📦 *PACOTE PROCESSADO*";
@@ -1909,7 +1973,7 @@ async function processarMensagemRecebida(item) {
         }
 
         if (comandoInput.startsWith('.ban')) {
-            let alvoBan = contextInfoMsg?.participant;
+            let alvoBan = contextInfoMsg?.participantPn || contextInfoMsg?.participant;
 
             if (!alvoBan) {
                 const mentions = contextInfoMsg?.mentionedJid || [];
@@ -2102,7 +2166,7 @@ async function processarMensagemRecebida(item) {
             );
 
             if (pacoteIdentificado.tipo !== 'normal') {
-                await registarCompraCliente(participante, telefoneSolicitado, pacoteIdentificado.megas, referenciaFinal);
+                await registarCompraCliente(participante, telefoneSolicitado, pacoteIdentificado.megas, referenciaFinal, sender);
 
                 let tituloMsg = "📦 *PACOTE PROCESSADO*";
                 if (pacoteIdentificado.tipo === 'diamante') tituloMsg = "💎 *PACOTE DIAMANTE PROCESSADO*";
@@ -2310,7 +2374,7 @@ async function processarMensagemRecebida(item) {
             const pacoteIdentificado = await identificarEProcessarPacote(transacaoReal.valor, null);
 
             if (pacoteIdentificado.tipo !== 'normal') {
-                await registarCompraCliente(participante, numeroVodacom, pacoteIdentificado.megas, referencia);
+                await registarCompraCliente(participante, numeroVodacom, pacoteIdentificado.megas, referencia, sender);
 
                 let tituloMsg = "📦 *PACOTE PROCESSADO*";
                 if (pacoteIdentificado.tipo === 'diamante') tituloMsg = "💎 *PACOTE DIAMANTE PROCESSADO*";
@@ -2396,7 +2460,7 @@ async function processarMensagemRecebida(item) {
         const pacoteIdentificado = await identificarEProcessarPacote(mem.valor, null);
 
         if (pacoteIdentificado.tipo !== 'normal') {
-            await registarCompraCliente(participante, numeroLimpoText, pacoteIdentificado.megas, mem.referencia);
+            await registarCompraCliente(participante, numeroLimpoText, pacoteIdentificado.megas, mem.referencia, sender);
 
             let tituloMsg = "📦 *PACOTE PROCESSADO*";
             if (pacoteIdentificado.tipo === 'diamante') tituloMsg = "💎 *PACOTE DIAMANTE PROCESSADO*";
