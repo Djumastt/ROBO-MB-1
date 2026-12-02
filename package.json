@@ -1,6 +1,12 @@
 {
+  "name": "auto-bot",
+  "version": "2.0.0",
+  "description": "Bot de vendas de megas com Evolution API e PostgreSQL no Railway",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
   "dependencies": {
-    "@supabase/supabase-js": "^2.118.0",
-    "@whiskeysockets/baileys": "^7.0.0-rc14"
+    "pg": "^8.13.1"
   }
 }
