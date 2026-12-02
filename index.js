@@ -154,9 +154,18 @@ async function inicializarBancoDados() {
             referencia TEXT,
             status TEXT DEFAULT 'pendente',
             usado_por TEXT,
-            data_uso TEXT
+            data_uso TEXT,
+            telefone TEXT,
+            pacote TEXT,
+            grupo_id TEXT,
+            enviado_em BIGINT
         );
     `);
+
+    await pool.query(`ALTER TABLE memoria_aguardando ADD COLUMN IF NOT EXISTS telefone TEXT;`);
+    await pool.query(`ALTER TABLE memoria_aguardando ADD COLUMN IF NOT EXISTS pacote TEXT;`);
+    await pool.query(`ALTER TABLE memoria_aguardando ADD COLUMN IF NOT EXISTS grupo_id TEXT;`);
+    await pool.query(`ALTER TABLE memoria_aguardando ADD COLUMN IF NOT EXISTS enviado_em BIGINT;`);
 
     await pool.query(`
         CREATE TABLE IF NOT EXISTS pagamentos (
@@ -255,6 +264,40 @@ function extrairReferenciaComprovativo(texto) {
     const match = texto.match(/(?:Confirmado|ID da transacao)[:\s]+([A-Za-z0-9._-]+)/i);
     if (!match || !match[1]) return 'N/A';
     return match[1].replace(/\.+$/, '').trim();
+}
+
+function extrairValorComprovativo(texto) {
+    if (!texto) return 0;
+    const match = texto.match(/(?:Transferiste|enviaste|valor[:\s]*)?\s*(\d+(?:\.\d{1,2})?)\s*MT/i);
+    if (!match || !match[1]) return 0;
+    return parseFloat(match[1]);
+}
+
+function extrairTelefoneComprovativo(texto) {
+    if (!texto) return null;
+    const textoSemPara = texto.replace(/para\s+(?:conta\s+)?(258)?(8[457]\d{7})/gi, 'REMOVIDO');
+    const numerosEncontrados = textoSemPara.match(/\b(8[45]\s*\d{3}\s*\d{4}|8[45]\d{7})\b/g) || [];
+    if (numerosEncontrados.length === 0) return null;
+    const ultimoNum = numerosEncontrados[numerosEncontrados.length - 1].replace(/\D/g, '');
+    if (ultimoNum.length === 9 && (ultimoNum.startsWith('84') || ultimoNum.startsWith('85'))) {
+        return ultimoNum;
+    }
+    return null;
+}
+
+function formatarTempoDecorrido(timestampMs) {
+    if (!timestampMs || Number.isNaN(Number(timestampMs))) return 'há pouco tempo';
+    const diffSeg = Math.max(0, Math.floor((Date.now() - Number(timestampMs)) / 1000));
+    if (diffSeg < 60) return `há ${diffSeg} seg`;
+    const diffMin = Math.floor(diffSeg / 60);
+    if (diffMin < 60) return `há ${diffMin} min`;
+    const horas = Math.floor(diffMin / 60);
+    const minutos = diffMin % 60;
+    if (horas < 24) {
+        return minutos > 0 ? `há ${horas}h ${minutos}min` : `há ${horas}h`;
+    }
+    const dias = Math.floor(horas / 24);
+    return `há ${dias}d ${horas % 24}h`;
 }
 
 async function enviarMensagemTexto(jid, texto, opcoes = {}) {
@@ -584,6 +627,20 @@ async function buscarRegistoComprovativoUsado(referencia) {
     }
 
     return null;
+}
+
+async function buscarRegistoAguardandoConfirmacao(referencia) {
+    if (!referencia || referencia === 'N/A') return null;
+
+    const { rows } = await pool.query(
+        `SELECT * FROM memoria_aguardando
+         WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1))
+           AND status = 'aguardando_confirmacao'
+         ORDER BY id DESC LIMIT 1`,
+        [String(referencia).trim()]
+    );
+
+    return rows[0] || null;
 }
 
 async function enviarAvisoComprovativoUsado(sender, participante, usuarioTag, jaUsado) {
@@ -1367,17 +1424,7 @@ async function processarMensagemRecebida(item) {
         }
 
         const referencia = extrairReferenciaComprovativo(text);
-
-        let textoSemPara = text.replace(/para\s+(258)?(8[457]\d{7})/gi, 'REMOVIDO');
-        let numerosEncontrados = textoSemPara.match(/\b(8[45]\s*\d{3}\s*\d{4}|8[45]\d{7})\b/g) || [];
-        let numeroVodacom = null;
-
-        if (numerosEncontrados.length > 0) {
-            let ultimoNum = numerosEncontrados[numerosEncontrados.length - 1].replace(/\D/g, '');
-            if (ultimoNum.startsWith('84') || ultimoNum.startsWith('85')) {
-                numeroVodacom = ultimoNum;
-            }
-        }
+        const numeroVodacom = extrairTelefoneComprovativo(text);
 
         const jaUsado = await buscarRegistoComprovativoUsado(referencia);
 
@@ -1393,7 +1440,62 @@ async function processarMensagemRecebida(item) {
         const transacaoReal = resTransacao.rows[0];
 
         if (!transacaoReal) {
-            await sendMention(`❌ *COMPROVATIVO INVÁLIDO OU NÃO ENCONTRADO!*\n\nVerifique se a referência está correcta ou se o pagamento já foi validado.`);
+            const jaEmEspera = await buscarRegistoAguardandoConfirmacao(referencia);
+
+            if (jaEmEspera) {
+                const tempoTexto = formatarTempoDecorrido(jaEmEspera.enviado_em);
+                const msgJaEnviado =
+                    `⏳ ${usuarioTag} *Comprovativo já enviado!*\n\n` +
+                    `Você já enviou este comprovativo *${tempoTexto}*.\n` +
+                    `💰 *Referência:* ${referencia}\n\n` +
+                    `Aguarde — assim que o sistema confirmar o teu pagamento, serás notificado!`;
+
+                try {
+                    await enviarMensagemTexto(sender, msgJaEnviado, { mentions: [participante] });
+                } catch {
+                    await enviarMensagemTexto(sender, msgJaEnviado);
+                }
+                return;
+            }
+
+            const valorExtraido = extrairValorComprovativo(text);
+            const pacotePrevisto = await identificarEProcessarPacote(valorExtraido || null, null);
+            const agoraMs = Date.now();
+            const dataHoraRegisto = new Date(agoraMs).toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' });
+
+            await pool.query(
+                `INSERT INTO memoria_aguardando (sender, valor, referencia, status, usado_por, data_uso, telefone, pacote, grupo_id, enviado_em)
+                 VALUES ($1, $2, $3, 'aguardando_confirmacao', $4, $5, $6, $7, $8, $9)`,
+                [
+                    participante,
+                    valorExtraido || pacotePrevisto.valor || 0,
+                    referencia,
+                    usuarioTag,
+                    dataHoraRegisto,
+                    numeroVodacom,
+                    pacotePrevisto.megas,
+                    sender,
+                    agoraMs
+                ]
+            );
+
+            await sendMention(
+                `❌ *COMPROVATIVO INVÁLIDO OU NÃO ENCONTRADO!*\n\n` +
+                `Verifique se a referência está correcta ou se o pagamento já foi validado.`
+            );
+
+            const valorTexto = valorExtraido || pacotePrevisto.valor || 0;
+            const msgAguardando =
+                `⏳ *AGUARDANDO MENSAGEM DE CONFIRMAÇÃO*\n\n` +
+                `💰 Referência: ${referencia}\n` +
+                `📊 Megas: ${pacotePrevisto.megas}\n` +
+                `📱 Número: ${numeroVodacom || 'Aguardando número'}\n` +
+                `💳 Valor: ${valorTexto}MT\n\n` +
+                `📨 A mensagem de confirmação ainda não foi recebida no sistema.\n` +
+                `🔄 Verificação automática ativa - você será notificado quando confirmado!\n` +
+                `⏰ ${dataHoraRegisto}`;
+
+            await enviarMensagemTexto(sender, msgAguardando);
             return;
         }
 
@@ -1566,6 +1668,93 @@ async function processarMensagemRecebida(item) {
 }
 
 // ==========================================
+// MONITOR DE CONFIRMAÇÕES PENDENTES
+// ==========================================
+function iniciarMonitorConfirmacoesPendentes() {
+    setInterval(async () => {
+        try {
+            const { rows: aguardandoLista } = await pool.query(
+                `SELECT * FROM memoria_aguardando WHERE status = 'aguardando_confirmacao' ORDER BY id ASC`
+            );
+            if (!aguardandoLista || aguardandoLista.length === 0) return;
+
+            for (const itemAg of aguardandoLista) {
+                if (!itemAg.referencia) continue;
+
+                const { rows: txRows } = await pool.query(
+                    `SELECT * FROM transecoes_pendentes
+                     WHERE UPPER(TRIM(referencia)) = UPPER(TRIM($1))
+                       AND status = 'pendente'
+                     ORDER BY id ASC LIMIT 1`,
+                    [String(itemAg.referencia).trim()]
+                );
+
+                const txPendente = txRows[0];
+                if (!txPendente) continue;
+
+                const valorAg = Number(itemAg.valor || 0);
+                const valorTx = Number(txPendente.valor || 0);
+                if (valorAg > 0 && valorTx > 0 && Math.abs(valorAg - valorTx) > 0.01) {
+                    continue;
+                }
+
+                const dataHoraAtual = new Date().toLocaleString('pt-PT', { timeZone: 'Africa/Maputo' });
+                const clienteJid = itemAg.sender;
+                const clienteNum = extrairNumeroLimpo(clienteJid);
+                const clienteTag = clienteNum ? `@${clienteNum}` : (itemAg.usado_por || '@Cliente');
+                const grupoDestino = itemAg.grupo_id || GRUPO_PERMITIDO_ID;
+
+                const pacoteInfo = await identificarEProcessarPacote(
+                    valorTx || valorAg || null,
+                    itemAg.pacote && itemAg.pacote !== 'N/A' ? itemAg.pacote : null
+                );
+
+                await pool.query(
+                    `UPDATE transecoes_pendentes SET status = 'processado' WHERE id = $1`,
+                    [txPendente.id]
+                );
+
+                await pool.query(
+                    `UPDATE memoria_aguardando
+                     SET status = 'usado', usado_por = $1, data_uso = $2, pacote = COALESCE($3, pacote)
+                     WHERE id = $4`,
+                    [clienteTag, dataHoraAtual, pacoteInfo.megas, itemAg.id]
+                );
+
+                const telFinal = itemAg.telefone || 'N/A';
+                if (telFinal !== 'N/A' && /^\d{9}$/.test(telFinal)) {
+                    await inserirNaFilaAtiva({
+                        telefone: telFinal,
+                        pacote: pacoteInfo.megas,
+                        status: 'pendente',
+                        sender: clienteJid,
+                        referencia: itemAg.referencia,
+                        grupo_id: grupoDestino
+                    });
+                }
+
+                const msgConfirmado =
+                    `✅ *Pedido Confirmado!*\n\n` +
+                    `💰 *Referência:* ${itemAg.referencia}\n` +
+                    `📊 *Megas:* ${pacoteInfo.megas}\n` +
+                    `📱 *Número:* ${telFinal}\n` +
+                    `👤 *Cliente:* ${clienteTag}\n\n` +
+                    `_⏳Processando... Aguarde enquanto o Sistema executa a transferência_`;
+
+                const mencoes = clienteJid ? [clienteJid] : [];
+                try {
+                    await enviarMensagemTexto(grupoDestino, msgConfirmado, { mentions: mencoes });
+                } catch {
+                    await enviarMensagemTexto(grupoDestino, msgConfirmado);
+                }
+            }
+        } catch (err) {
+            console.log("Erro no monitor de confirmações pendentes:", err);
+        }
+    }, 4000);
+}
+
+// ==========================================
 // MONITOR DO MACRODROID DIRETO E INFALÍVEL
 // ==========================================
 function iniciarMonitorMacrodroid() {
@@ -1713,6 +1902,7 @@ async function startBot() {
     await carregarConfigFilas();
     iniciarServidorWebhook();
     iniciarMonitorMacrodroid();
+    iniciarMonitorConfirmacoesPendentes();
 }
 
 startBot();
