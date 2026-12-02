@@ -338,6 +338,35 @@ async function enviarImagemSemLegenda(jid, base64Png, opcoes = {}) {
     return await evoRequest(`/message/sendMedia/${EVOLUTION_INSTANCE}`, 'POST', payload);
 }
 
+async function obterLinkConviteGrupo(groupJid) {
+    const data = await evoRequest(
+        `/group/inviteCode/${EVOLUTION_INSTANCE}?groupJid=${encodeURIComponent(groupJid)}`,
+        'GET'
+    );
+
+    const urlDireta =
+        data?.inviteUrl ||
+        data?.url ||
+        data?.data?.inviteUrl ||
+        data?.data?.url;
+
+    if (urlDireta) return urlDireta;
+
+    const codigo =
+        data?.code ||
+        data?.inviteCode ||
+        data?.data?.code ||
+        data?.data?.inviteCode;
+
+    if (codigo) {
+        return String(codigo).startsWith('http')
+            ? String(codigo)
+            : `https://chat.whatsapp.com/${codigo}`;
+    }
+
+    return null;
+}
+
 // ==========================================
 // GERADOR DE IMAGEM PNG NITIDA DO PAINEL DE FILA
 // ==========================================
@@ -440,7 +469,6 @@ function criarCanvasPixel(width, height, bgColor = [10, 14, 12]) {
         fillRect(x + w - thickness, y, thickness, h, color);
     }
 
-    // Desenha glifo 7x9 com suavização leve nas bordas para evitar serrilhado
     function drawText(text, x, y, scale, color) {
         const clean = normalizarAsciiPainel(text);
         let cursorX = x;
@@ -542,11 +570,9 @@ function gerarImagemPainelFilaBase64(dadosPainel) {
 
     const c = criarCanvasPixel(width, height, [10, 14, 12]);
 
-    // Faixa superior com tom verde/escuro
     c.fillRect(0, 0, width, 240, [14, 42, 24]);
     c.fillRect(0, 150, width, 90, [10, 14, 12]);
 
-    // Cabeçalho DJUMASTT TECHNOLOGIES
     c.drawText('DJUMASTT', 52, 34, 6, [52, 211, 153]);
     c.drawText('TECHNOLOGIES', 440, 34, 6, [245, 245, 245]);
 
@@ -554,34 +580,29 @@ function gerarImagemPainelFilaBase64(dadosPainel) {
     c.drawText(`${dadosPainel.dataHora} . CABO DELGADO`, 52, 134, 2, [156, 163, 175]);
     c.drawText(`GRUPO: ${dadosPainel.nomeGrupo}`, 52, 166, 3, [243, 244, 246]);
 
-    // 3 Cartões de resumo
     const cardW = 346;
     const cardH = 152;
     const gap = 30;
     const startX = 52;
     const cardY = 215;
 
-    // Cartão 1: NA FILA
     c.fillRect(startX, cardY, cardW, cardH, [18, 20, 19]);
     c.strokeRect(startX, cardY, cardW, cardH, 3, [55, 65, 60]);
     c.drawCenteredText(String(dadosPainel.totalNaFila), startX + cardW / 2, cardY + 24, 7, [255, 255, 255]);
     c.drawCenteredText('NA FILA', startX + cardW / 2, cardY + 104, 3, [156, 163, 175]);
 
-    // Cartão 2: A ENVIAR
     const c2X = startX + cardW + gap;
     c.fillRect(c2X, cardY, cardW, cardH, [14, 34, 22]);
     c.strokeRect(c2X, cardY, cardW, cardH, 3, [34, 197, 94]);
     c.drawCenteredText(String(dadosPainel.totalAEnviar), c2X + cardW / 2, cardY + 24, 7, [34, 197, 94]);
     c.drawCenteredText('A ENVIAR', c2X + cardW / 2, cardY + 104, 3, [134, 239, 172]);
 
-    // Cartão 3: A AGUARDAR
     const c3X = c2X + cardW + gap;
     c.fillRect(c3X, cardY, cardW, cardH, [36, 25, 10]);
     c.strokeRect(c3X, cardY, cardW, cardH, 3, [245, 158, 11]);
     c.drawCenteredText(String(dadosPainel.totalAguardando), c3X + cardW / 2, cardY + 24, 7, [245, 158, 11]);
     c.drawCenteredText('A AGUARDAR', c3X + cardW / 2, cardY + 104, 3, [252, 211, 77]);
 
-    // Lista de itens
     const listaY = cardY + cardH + 32;
     if (maxLinhasVisiveis === 0) {
         c.fillRect(52, listaY, width - 104, 76, [20, 22, 21]);
@@ -601,7 +622,6 @@ function gerarImagemPainelFilaBase64(dadosPainel) {
         }
     }
 
-    // Rodapé
     const rodapeY = height - 52;
     c.fillRect(52, rodapeY - 16, width - 104, 2, [38, 42, 40]);
     c.drawText('PROCESSAMENTO AUTOMATICO 24/7', 52, rodapeY, 2, [229, 231, 235]);
@@ -711,6 +731,41 @@ async function inserirNaFilaAtiva(dadosPedido) {
         console.log(`Erro ao inserir na tabela ${tabelaDestino}:`, error);
     }
     return tabelaDestino;
+}
+
+async function listarItensPendentesFilaOrdenados() {
+    const filasParaConsultar = ['fila_macrodroid'];
+    for (const tabFila of TABELAS_FILA.slice(1)) {
+        if (memoriaFilas[tabFila] === true) {
+            filasParaConsultar.push(tabFila);
+        }
+    }
+
+    const listaPendentes = [];
+    for (const tabelaAtual of filasParaConsultar) {
+        try {
+            const { rows } = await pool.query(
+                `SELECT id, telefone, pacote, status, referencia, criado_em
+                 FROM ${tabelaAtual}
+                 WHERE status = 'pendente'
+                 ORDER BY id ASC`
+            );
+            for (const r of rows) {
+                listaPendentes.push({
+                    tabela: tabelaAtual,
+                    id: r.id,
+                    telefone: r.telefone,
+                    pacote: r.pacote,
+                    referencia: r.referencia,
+                    criado_em: r.criado_em
+                });
+            }
+        } catch {
+            // ignora tabela caso não exista
+        }
+    }
+
+    return listaPendentes;
 }
 
 function formatarNomeDispositivo(nomeTabela) {
@@ -1238,6 +1293,108 @@ async function processarMensagemRecebida(item) {
 
         const comandoInput = text.trim().toLowerCase();
 
+        if (comandoInput === '.link') {
+            try {
+                const linkGrupo = await obterLinkConviteGrupo(sender);
+                if (!linkGrupo) {
+                    await enviarMensagemTexto(
+                        sender,
+                        '❌ Não foi possível obter o link do grupo. Verifique se o bot é administrador.',
+                        { quotedKey: key }
+                    );
+                    return;
+                }
+
+                const msgLink =
+                    `🔗 *LINK DO GRUPO*\n\n` +
+                    `Copie e partilhe o link abaixo:\n` +
+                    `${linkGrupo}`;
+
+                await enviarMensagemTexto(sender, msgLink, { quotedKey: key });
+            } catch (errLink) {
+                console.log("Erro ao obter link do grupo:", errLink);
+                await enviarMensagemTexto(
+                    sender,
+                    '❌ Erro ao buscar o link do grupo. Confirme se o bot tem permissão de admin para gerar convite.',
+                    { quotedKey: key }
+                );
+            }
+            return;
+        }
+
+        if (comandoInput === '.limparfilas') {
+            let totalRemovidos = 0;
+
+            for (const tabFila of TABELAS_FILA) {
+                try {
+                    const resDel = await pool.query(
+                        `DELETE FROM ${tabFila} WHERE status = 'pendente'`
+                    );
+                    totalRemovidos += resDel.rowCount || 0;
+                } catch {
+                    // ignora tabela caso não exista
+                }
+            }
+
+            await enviarMensagemTexto(
+                sender,
+                `🧹 *Filas pendentes limpas!* (${totalRemovidos} pedido(s) pendente(s) removido(s)).`,
+                { quotedKey: key }
+            );
+            return;
+        }
+
+        if (comandoInput.startsWith('.limparfila')) {
+            const matchLimpar = comandoInput.match(/^\.limparfila(\d+)$/);
+            if (!matchLimpar) {
+                await enviarMensagemTexto(
+                    sender,
+                    '⚠️ Formato inválido! Use `.limparfila1` (ou o número da posição na fila, ex: `.limparfila2`).',
+                    { quotedKey: key }
+                );
+                return;
+            }
+
+            const posicaoSolicitada = parseInt(matchLimpar[1], 10);
+            if (!Number.isInteger(posicaoSolicitada) || posicaoSolicitada < 1) {
+                await enviarMensagemTexto(sender, '⚠️ Informe uma posição válida (a partir de 1).', { quotedKey: key });
+                return;
+            }
+
+            const itensPendentes = await listarItensPendentesFilaOrdenados();
+            if (posicaoSolicitada > itensPendentes.length) {
+                await enviarMensagemTexto(
+                    sender,
+                    `⚠️ Não existe nenhum pedido pendente na posição *${posicaoSolicitada}* da fila (total pendente: *${itensPendentes.length}*).`,
+                    { quotedKey: key }
+                );
+                return;
+            }
+
+            const itemAlvo = itensPendentes[posicaoSolicitada - 1];
+
+            try {
+                await pool.query(
+                    `DELETE FROM ${itemAlvo.tabela} WHERE id = $1`,
+                    [itemAlvo.id]
+                );
+
+                await enviarMensagemTexto(
+                    sender,
+                    `🧹 *Posição ${posicaoSolicitada} da fila removida!*\n📱 Número: ${itemAlvo.telefone || 'N/A'}\n📦 Pacote: ${itemAlvo.pacote || 'N/A'}`,
+                    { quotedKey: key }
+                );
+            } catch (errLimparItem) {
+                console.log("Erro ao remover item da fila:", errLimparItem);
+                await enviarMensagemTexto(
+                    sender,
+                    `❌ Erro ao remover a posição ${posicaoSolicitada} da fila.`,
+                    { quotedKey: key }
+                );
+            }
+            return;
+        }
+
         if (comandoInput === '.fila') {
             let nomeGrupo = 'NET BARATOS ON 24h';
             try {
@@ -1251,44 +1408,25 @@ async function processarMensagemRecebida(item) {
                 // mantém nome padrão caso não consiga ler metadados
             }
 
-            const filasParaConsultar = ['fila_macrodroid'];
-            for (const tabFila of TABELAS_FILA.slice(1)) {
-                if (memoriaFilas[tabFila] === true) {
-                    filasParaConsultar.push(tabFila);
-                }
-            }
+            const pendentesRaw = await listarItensPendentesFilaOrdenados();
+            const itensFila = pendentesRaw.map(r => {
+                const telLimpo = String(r.telefone || '').replace(/\D/g, '');
+                const telMascarado = telLimpo.length >= 6
+                    ? `${telLimpo.slice(0, 2)} *** ${telLimpo.slice(-3)}`
+                    : (r.telefone || 'N/A');
 
-            const itensFila = [];
-            for (const tabelaAtual of filasParaConsultar) {
-                try {
-                    const { rows } = await pool.query(
-                        `SELECT id, telefone, pacote, status, referencia, criado_em
-                         FROM ${tabelaAtual}
-                         WHERE status = 'pendente'
-                         ORDER BY id ASC`
-                    );
-                    for (const r of rows) {
-                        const telLimpo = String(r.telefone || '').replace(/\D/g, '');
-                        const telMascarado = telLimpo.length >= 6
-                            ? `${telLimpo.slice(0, 2)} *** ${telLimpo.slice(-3)}`
-                            : (r.telefone || 'N/A');
+                const criadoMs = r.criado_em ? new Date(r.criado_em).getTime() : Date.now();
+                const segDecorridos = Math.max(0, Math.floor((Date.now() - criadoMs) / 1000));
+                const minDec = Math.floor(segDecorridos / 60);
+                const segRest = segDecorridos % 60;
+                const tempoEspera = segDecorridos < 5 ? '-' : `${minDec}M ${segRest}S`;
 
-                        const criadoMs = r.criado_em ? new Date(r.criado_em).getTime() : Date.now();
-                        const segDecorridos = Math.max(0, Math.floor((Date.now() - criadoMs) / 1000));
-                        const minDec = Math.floor(segDecorridos / 60);
-                        const segRest = segDecorridos % 60;
-                        const tempoEspera = segDecorridos < 5 ? '-' : `${minDec}M ${segRest}S`;
-
-                        itensFila.push({
-                            telefoneMascarado: telMascarado,
-                            pacote: r.pacote || 'N/A',
-                            tempoEspera
-                        });
-                    }
-                } catch {
-                    // ignora tabela caso não exista
-                }
-            }
+                return {
+                    telefoneMascarado: telMascarado,
+                    pacote: r.pacote || 'N/A',
+                    tempoEspera
+                };
+            });
 
             let totalAguardando = 0;
             try {
